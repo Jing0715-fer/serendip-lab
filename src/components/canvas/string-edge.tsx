@@ -1,6 +1,6 @@
 'use client';
 
-// 红绳边 · v4 —— 真实侦探墙「图钉对图钉」垂坠红绳 + 同列外绕走廊 + 悬停/选中按需显标
+// 红绳边 · v4 —— 真实侦探墙「图钉对图钉」垂坠红绳 + 同列外绕走廊 + 悬停/选中按需显标 + 暗色高对比度变量
 import { memo, type CSSProperties } from 'react';
 import {
   BaseEdge,
@@ -21,7 +21,7 @@ export type StringEdgeData = {
   showAllLabels?: boolean;
   /** 焦点连线模式：未悬停/选中时全局边退为极淡丝线，避免大图连线蜘蛛网 */
   focusEdgesOnly?: boolean;
-  /** 类型筛选未命中时淡化 */
+  /** 类型/搜索筛选未命中时淡化 */
   dimmed?: boolean;
 };
 export type EvidenceFlowEdge = Edge<StringEdgeData>;
@@ -31,11 +31,11 @@ export const STRING_STYLE: Record<
   EdgeRelation,
   { color: string; width: number; dash?: string; ring?: boolean }
 > = {
-  supports: { color: '#b91c1c', width: 2.1, ring: true },
-  contradicts: { color: '#2b251e', width: 2.0, dash: '7 4' },
-  relates: { color: '#8a7a64', width: 1.75 },
-  derives: { color: '#b45309', width: 1.85, dash: '2 5' },
-  answers: { color: '#15803d', width: 2.1 },
+  supports: { color: 'var(--string-supports)', width: 2.1, ring: true },
+  contradicts: { color: 'var(--string-contradicts)', width: 2.0, dash: '7 4' },
+  relates: { color: 'var(--string-relates)', width: 1.75 },
+  derives: { color: 'var(--string-derives)', width: 1.85, dash: '2 5' },
+  answers: { color: 'var(--string-answers)', width: 2.1 },
 };
 
 type Box = { x: number; y: number; w: number; h: number };

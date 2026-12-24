@@ -76,6 +76,10 @@ const KIND_STYLE: Record<NodeKind, { dot: string; badge: string }> = {
     dot: '#be123c',
     badge: 'bg-rose-100/90 text-rose-950 border-rose-300/80 dark:bg-rose-950/50 dark:text-rose-200 dark:border-rose-800/70',
   },
+  topic: {
+    dot: '#a3450f',
+    badge: 'bg-amber-100/90 text-amber-950 border-amber-400/80 dark:bg-amber-950/50 dark:text-amber-200 dark:border-amber-700/70',
+  },
 };
 
 const CAUSAL_TIERS: { id: string; label: string; subtitle: string; dotColor: string; kinds: NodeKind[] }[] = [
@@ -88,10 +92,10 @@ const CAUSAL_TIERS: { id: string; label: string; subtitle: string; dotColor: str
   },
   {
     id: 'tier-hypothesis',
-    label: 'L2 假说 & 洞见',
-    subtitle: '机制推演、核心假说与综合洞见',
+    label: 'L2 假说、洞见 & 深研课题',
+    subtitle: '机制推演、核心假说、综合洞见与待探索课题',
     dotColor: '#7c3aed',
-    kinds: ['hypothesis', 'insight'],
+    kinds: ['hypothesis', 'insight', 'topic'],
   },
   {
     id: 'tier-evidence',
@@ -109,7 +113,7 @@ const CAUSAL_TIERS: { id: string; label: string; subtitle: string; dotColor: str
   },
 ];
 
-const KIND_ORDER: NodeKind[] = ['question', 'gap', 'hypothesis', 'insight', 'evidence', 'source'];
+const KIND_ORDER: NodeKind[] = ['question', 'gap', 'hypothesis', 'insight', 'topic', 'evidence', 'source'];
 
 function formatConfidence(c: number | null): { text: string; cls: string } {
   if (c == null || Number.isNaN(c)) {

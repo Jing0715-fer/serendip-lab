@@ -1,12 +1,14 @@
 'use client';
 
-// activity-tab.tsx — 活动日志：Agent 每一步思考与工具调用的全程记录
+// activity-tab.tsx — 活动日志：Agent 每一步思考与工具调用的全程记录（含 Critic 审稿态 + 双语 + 分页加载）
 import { memo } from 'react';
 import {
   Activity,
   BrainCircuit,
   CheckCircle2,
   ChevronRight,
+  ChevronUp,
+  Loader2,
   Scale,
   ShieldAlert,
   Wrench,
@@ -14,36 +16,22 @@ import {
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useStudio, fmtTime, fmtElapsed } from '@/store/studio';
+import { TOOL_LABEL, fmt, useI18n, useT } from '@/lib/i18n';
 import type { ActivityEvent } from '@/lib/types';
 
-const TOOL_LABEL: Record<string, string> = {
-  pubmed_search: 'PubMed 检索',
-  pubmed_fetch: 'PubMed 摘要精读',
-  europepmc_search: 'Europe PMC 检索',
+const EXTRA_TOOL_LABEL: Record<string, string> = {
   preprint_search: 'bioRxiv/medRxiv 预印本检索',
   europepmc_fulltext: 'Europe PMC 全文精读',
-  openalex_search: 'OpenAlex 检索',
   openalex_citations: 'OpenAlex 双向追引',
-  uniprot_search: 'UniProt 蛋白查询',
-  ncbi_gene: 'NCBI 基因查询',
-  pdb_search: 'PDB 结构检索',
-  taxonomy_search: 'Taxonomy 物种查询',
   clinvar_search: 'ClinVar 变异检索',
   clinicaltrials_search: 'ClinicalTrials 临床试验',
   alphafold_lookup: 'AlphaFold 结构置信度',
   string_interactions: 'STRING 蛋白互作网络',
   emdb_search: 'EMDB 电镜密度图检索',
   chembl_lookup: 'ChEMBL 靶点/小分子活性',
-  web_search: 'Web 搜索',
-  web_read: '网页精读',
   read_artifact: '回读完整输出',
-  add_evidence: '钉上证据',
-  link_evidence: '连接红绳',
   update_evidence: '更新证据',
   batch_graph_ops: '批量更新证据墙',
-  note_gap: '记录空白',
-  ask_user: '向用户提问',
-  finish_task: '任务小结',
 };
 
 function isCriticEvent(ev: ActivityEvent): boolean {
@@ -76,6 +64,7 @@ function parseCriticVerdict(summary: string): { verdict: string; label: string; 
 }
 
 const EventRow = memo(function EventRow({ ev }: { ev: ActivityEvent }) {
+  const lang = useI18n((s) => s.lang);
   const critic = isCriticEvent(ev);
   const unverifiedWarn = ev.type === 'notice' && ev.summary.includes('引用待核实');
   let icon;
@@ -109,8 +98,7 @@ const EventRow = memo(function EventRow({ ev }: { ev: ActivityEvent }) {
     }
   }
 
-  const toolLabel = ev.tool ? (TOOL_LABEL[ev.tool] ?? ev.tool) : null;
-
+  const toolLabel = ev.tool ? (TOOL_LABEL[ev.tool]?.[lang] ?? EXTRA_TOOL_LABEL[ev.tool] ?? ev.tool) : null;
   return (
     <div className={cn('flex gap-2.5 py-1.5', critic && 'rounded-lg bg-violet-50/50 px-1.5 dark:bg-violet-950/20')}>
       <div className="flex w-12 shrink-0 flex-col items-end">
@@ -155,8 +143,12 @@ const EventRow = memo(function EventRow({ ev }: { ev: ActivityEvent }) {
 
 export function ActivityTab() {
   const activity = useStudio((s) => s.activity);
+  const activityHasMore = useStudio((s) => s.activityHasMore);
+  const activityLoading = useStudio((s) => s.activityLoading);
+  const loadEarlierActivity = useStudio((s) => s.loadEarlierActivity);
   const stats = useStudio((s) => s.stats);
   const nodes = useStudio((s) => s.nodes);
+  const t = useT();
 
   const list = [...activity].reverse(); // 最新在上
   const criticEvents = list.filter(isCriticEvent);
@@ -174,10 +166,10 @@ export function ActivityTab() {
         {stats && (
           <div className="mb-4 grid grid-cols-2 gap-2 rounded-2xl border border-stone-300/70 bg-white/60 p-3 text-center dark:border-stone-700 dark:bg-stone-800/50 sm:grid-cols-5">
             {[
-              { label: '调查步数', value: `${stats.stepsUsed}/${stats.maxSteps}` },
-              { label: '工具调用', value: String(stats.toolCalls) },
-              { label: 'LLM 推理', value: String(stats.llmCalls) },
-              { label: '证据节点', value: String(stats.evidenceCount + stats.sourceCount) },
+              { label: t('act.steps'), value: `${stats.stepsUsed}/${stats.maxSteps}` },
+              { label: t('act.toolCalls'), value: String(stats.toolCalls) },
+              { label: t('act.llmCalls'), value: String(stats.llmCalls) },
+              { label: t('act.evidence'), value: String(stats.evidenceCount + stats.sourceCount) },
               {
                 label: unverifiedCount > 0 ? `引用核验（${unverifiedCount}待核实）` : '已核验引用',
                 value: `${verifiedCount}/${citedNodes.length}`,
@@ -224,13 +216,36 @@ export function ActivityTab() {
             <div className="flex h-14 w-14 items-center justify-center rounded-full border-2 border-dashed border-stone-300 text-stone-300 dark:border-stone-700">
               <Activity size={22} />
             </div>
-            <div className="font-display text-[15px] font-bold text-stone-600 dark:text-stone-300">暂无活动记录</div>
+            <div className="font-display text-[15px] font-bold text-stone-600 dark:text-stone-300">{t('act.emptyTitle')}</div>
             <p className="max-w-[340px] text-[12.5px] leading-relaxed text-stone-400">
-              Agent 的每一步思考、每一次数据库检索、每一条证据落墙，都会在这里留下完整的时间线。
+              {t('act.emptyBody')}
             </p>
           </div>
         ) : (
           <div className="divide-y divide-stone-200/70 rounded-2xl border border-stone-300/70 bg-white/50 px-3 py-2 dark:divide-stone-700/60 dark:border-stone-700 dark:bg-stone-800/40">
+            {/* Task 29 P1-③：长会话初始只携带尾部 240 条——顶部按钮向更早翻页（游标分页，每页 100 条） */}
+            {activityHasMore && (
+              <div className="py-2">
+                <button
+                  type="button"
+                  onClick={() => void loadEarlierActivity()}
+                  disabled={activityLoading}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-stone-300 py-2 text-[12px] font-medium text-stone-500 transition-colors hover:border-stone-400 hover:text-stone-700 disabled:cursor-not-allowed disabled:opacity-60 dark:border-stone-600 dark:text-stone-400 dark:hover:border-stone-500 dark:hover:text-stone-200"
+                >
+                  {activityLoading ? (
+                    <>
+                      <Loader2 size={13} className="animate-spin" />
+                      {t('act.loadingEarlier')}
+                    </>
+                  ) : (
+                    <>
+                      <ChevronUp size={13} />
+                      {fmt(t('act.loadEarlier'), { n: 100 })}
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
             {list.map((ev) => (
               <EventRow key={ev.id} ev={ev} />
             ))}

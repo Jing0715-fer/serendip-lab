@@ -2,15 +2,18 @@
 import { now, uuid } from '../util'
 import {
   db,
+  EVIDENCE_LEVELS,
   insertActivity,
   mapEdge,
   mapNode,
   mapQuestion,
+  NODE_KINDS,
   touchSession,
   type BoardEdge,
   type BoardNode,
   type EdgeRelation,
   type EdgeRow,
+  type EvidenceLevel,
   type NodeKind,
   type NodeRow,
   type QuestionRow,
@@ -24,14 +27,15 @@ export function insertNode(
 ): BoardNode {
   const id = n.id || uuid()
   const t = now()
+  const level = n.level && EVIDENCE_LEVELS.includes(n.level) ? n.level : null
   db.run(
-    `INSERT INTO nodes(id,session_id,kind,title,content,detail,tags,source_url,source_ref,confidence,starred,pinned_by,status,x,y,created_at,updated_at)
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    `INSERT INTO nodes(id,session_id,kind,title,content,detail,tags,source_url,source_ref,confidence,level,starred,pinned_by,status,x,y,created_at,updated_at)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     [
       id, sessionId, n.kind, n.title.slice(0, 60), (n.content || '').slice(0, 400),
       (n.detail || '').slice(0, 1200) || null,
       JSON.stringify(n.tags || []), n.sourceUrl ?? null, n.sourceRef ?? null,
-      n.confidence ?? null, n.starred ? 1 : 0, n.pinnedBy || 'agent', n.status || 'new',
+      n.confidence ?? null, level, n.starred ? 1 : 0, n.pinnedBy || 'agent', n.status || 'new',
       null, null, t, t,
     ]
   )
@@ -39,7 +43,7 @@ export function insertNode(
     id, kind: n.kind, title: n.title.slice(0, 60), content: (n.content || '').slice(0, 400),
     detail: (n.detail || '').slice(0, 1200) || null,
     tags: n.tags || [], sourceUrl: n.sourceUrl ?? null, sourceRef: n.sourceRef ?? null,
-    confidence: n.confidence ?? null, starred: !!n.starred, pinnedBy: n.pinnedBy || 'agent',
+    confidence: n.confidence ?? null, level, starred: !!n.starred, pinnedBy: n.pinnedBy || 'agent',
     status: n.status || 'new', createdAt: t, position: null,
   }
 }
@@ -53,18 +57,39 @@ export function findNodeByTitle(sessionId: string, title: string): BoardNode | n
   const nodes = listNodes(sessionId)
   const norm = (s: string) => s.toLowerCase().replace(/\s+/g, '')
   const t = norm(title)
-  const hit = nodes.find((n) => norm(n.title) === t)
-  if (hit) return hit
-  const contains = nodes.filter((n) => norm(n.title).includes(t) || t.includes(norm(n.title)))
-  if (contains.length) return contains[contains.length - 1]
+  return nodes.find((n) => norm(n.title) === t) ?? null
+}
+
+/** 从 sourceRef / sourceUrl 提取规范化文献标识（PMID 优先，其次 DOI）作为同源去重键 */
+export function sourceDedupKey(sourceRef?: string | null, sourceUrl?: string | null): string | null {
+  const ref = String(sourceRef || '').trim()
+  const url = String(sourceUrl || '').trim()
+  const grab = (s: string): string | null => {
+    if (!s) return null
+    let m = /\bpmid[:\s]*(\d{4,9})\b/i.exec(s) || /pubmed\.ncbi\.nlm\.nih\.gov\/(\d{4,9})/i.exec(s) || /[?&;]pmid=(\d{4,9})\b/i.exec(s)
+    if (m) return `PMID:${m[1]}`
+    m = /\bdoi[:\s]*(10\.\d{4,9}\/[^\s"'<>]+)/i.exec(s) || /doi\.org\/(10\.\d{4,9}\/[^\s"'<>]+)/i.exec(s)
+    if (m) return `DOI:${m[1].replace(/[.,;)]+$/, '').toLowerCase()}`
+    return null
+  }
+  return grab(ref) ?? grab(url)
+}
+
+/** 按同源去重键找已钉的证据/文献卡 */
+export function findNodeBySourceKey(sessionId: string, key: string): BoardNode | null {
+  for (const n of listNodes(sessionId)) {
+    if (n.kind !== 'evidence' && n.kind !== 'source') continue
+    const k = sourceDedupKey(n.sourceRef, n.sourceUrl)
+    if (k && k === key) return n
+  }
   return null
 }
 
 export function updateNode(
   sessionId: string,
   nodeId: string,
-  patch: Partial<Pick<BoardNode, 'confidence' | 'content' | 'detail' | 'status' | 'tags' | 'title' | 'starred'>>
-) {
+  patch: Partial<Pick<BoardNode, 'confidence' | 'content' | 'detail' | 'status' | 'tags' | 'title' | 'starred' | 'level' | 'kind'>>
+): BoardNode | null {
   const sets: string[] = []
   const vals: any[] = []
   if (patch.confidence !== undefined) { sets.push('confidence=?'); vals.push(patch.confidence) }
@@ -74,9 +99,14 @@ export function updateNode(
   if (patch.tags !== undefined) { sets.push('tags=?'); vals.push(JSON.stringify(patch.tags)) }
   if (patch.title !== undefined) { sets.push('title=?'); vals.push(patch.title.slice(0, 60)) }
   if (patch.starred !== undefined) { sets.push('starred=?'); vals.push(patch.starred ? 1 : 0) }
-  if (!sets.length) return
-  db.run(`UPDATE nodes SET ${sets.join(',')}, updated_at=${now()} WHERE id=? AND session_id=?`, [...vals, nodeId, sessionId])
-  touchSession(sessionId)
+  if (patch.level !== undefined) { sets.push('level=?'); vals.push(patch.level != null && EVIDENCE_LEVELS.includes(patch.level) ? patch.level : null) }
+  if (patch.kind !== undefined && NODE_KINDS.includes(patch.kind)) { sets.push('kind=?'); vals.push(patch.kind) }
+  if (sets.length) {
+    db.run(`UPDATE nodes SET ${sets.join(',')}, updated_at=${now()} WHERE id=? AND session_id=?`, [...vals, nodeId, sessionId])
+    touchSession(sessionId)
+  }
+  const row = db.query('SELECT * FROM nodes WHERE id=? AND session_id=?').get(nodeId, sessionId) as NodeRow | null
+  return row ? mapNode(row) : null
 }
 
 export function deleteNode(sessionId: string, nodeId: string): boolean {
@@ -96,12 +126,24 @@ export function updateNodeContent(
   confidence: number | null,
   sourceRef: string | null,
   sourceUrl: string | null,
-  detail?: string | null
+  detail?: string | null,
+  level?: EvidenceLevel | null
 ) {
   db.run(
-    `UPDATE nodes SET content=?, confidence=?, source_ref=COALESCE(?, source_ref), source_url=COALESCE(?, source_url), detail=COALESCE(?, detail), updated_at=${now()} WHERE id=? AND session_id=?`,
-    [content.slice(0, 400), confidence, sourceRef, sourceUrl, detail ? detail.slice(0, 1200) : null, nodeId, sessionId]
+    `UPDATE nodes SET content=?, confidence=?, source_ref=COALESCE(?, source_ref), source_url=COALESCE(?, source_url), detail=COALESCE(?, detail), level=COALESCE(?, level), updated_at=${now()} WHERE id=? AND session_id=?`,
+    [content.slice(0, 400), confidence, sourceRef, sourceUrl, detail ? detail.slice(0, 1200) : null, level ?? null, nodeId, sessionId]
   )
+}
+
+export function deleteStaleTopicNodes(sessionId: string, keepTitles: string[]): number {
+  const norm = (s: string) => s.toLowerCase().replace(/\s+/g, '')
+  const keep = new Set(keepTitles.map(norm))
+  const stale = listNodes(sessionId).filter((n) => n.kind === 'topic' && !keep.has(norm(n.title)))
+  for (const n of stale) {
+    db.run('DELETE FROM edges WHERE session_id=? AND (source=? OR target=?)', [sessionId, n.id, n.id])
+    db.run('DELETE FROM nodes WHERE id=? AND session_id=?', [n.id, sessionId])
+  }
+  return stale.length
 }
 
 export function setNodePositions(sessionId: string, positions: { id: string; x: number; y: number }[]) {
@@ -164,6 +206,17 @@ export function insertEdgesBatch(
 export function listEdges(sessionId: string): BoardEdge[] {
   const rows = db.query('SELECT * FROM edges WHERE session_id=? ORDER BY created_at ASC').all(sessionId) as EdgeRow[]
   return rows.map(mapEdge)
+}
+
+export function findEdge(sessionId: string, source: string, target: string, relation: EdgeRelation): BoardEdge | null {
+  const r = db
+    .query('SELECT * FROM edges WHERE session_id=? AND source=? AND target=? AND relation=?')
+    .get(sessionId, source, target, relation) as EdgeRow | undefined
+  return r ? mapEdge(r) : null
+}
+
+export function updateEdgeLabel(sessionId: string, edgeId: string, label: string): void {
+  db.run('UPDATE edges SET label=? WHERE session_id=? AND id=?', [label.slice(0, 200), sessionId, edgeId])
 }
 
 export function deleteEdge(sessionId: string, edgeId: string): boolean {

@@ -1,13 +1,18 @@
 // runtime/snapshot.ts — 运行时常量、全量 state 快照、证据墙摘要与 Scratchpad 序列化
 import {
   computeStats,
+  EVIDENCE_LEVELS,
   getBudget,
   getNarrativeSnapshot,
+  getPendingFinal,
   getPlan,
   getSessionRow,
   listEdges,
   listNodes,
   listQuestions,
+  listTaskRecords,
+  type BoardNode,
+  type EvidenceLevel,
 } from '../db'
 import { now, oneLine } from '../util'
 
@@ -57,6 +62,39 @@ export type CriticOut = {
   graph_ops?: any[]
 }
 
+/** 归一化证据等级：严格匹配六个合法值，否则 null */
+export function normalizeLevel(v: unknown): EvidenceLevel | null {
+  const s = String(v ?? '').trim().toLowerCase()
+  return (EVIDENCE_LEVELS as string[]).includes(s) ? (s as EvidenceLevel) : null
+}
+
+const PRECLINICAL_RE = /临床前|preclinical|小鼠|\bmouse\b|\bmice\b|murine|C57BL|BALB|裸鼠|鼠模型|异种移植|xenograft|\bPDX\b/i
+const INVITRO_RE = /细胞系|cell lines?\b|in vitro|体外培养|培养细胞|2D 培养|3D 培养|类器官|organoids?\b/i
+const HUMAN_RE = /患者|patient|受试者|参与者|志愿者|队列|cohort|前瞻性|回顾性|prospective|retrospective|临床试验|clinical trial|\btrial\b|随机|randomi[sz]ed|安慰剂|placebo|人群|人体|人类|流行病学|epidemiolog|孟德尔|Mendelian|全基因组关联|\bGWAS\b/i
+
+export function sanityCheckLevel(level: EvidenceLevel | null, title: string, content: string): EvidenceLevel | null {
+  if (!level || level === 'user' || level === 'computational') return level
+  const text = `${title} ${content}`
+  if (HUMAN_RE.test(text)) return level
+  if ((level === 'rct' || level === 'cohort') && PRECLINICAL_RE.test(text)) return 'animal'
+  if ((level === 'rct' || level === 'cohort' || level === 'animal') && INVITRO_RE.test(text) && !PRECLINICAL_RE.test(text)) return 'invitro'
+  return level
+}
+
+/** 按标题解析节点（id 精确 → 规范化标题精确 → 子串包含取最新） */
+export function resolveNodeByTitle(nodes: BoardNode[], q: string): BoardNode | null {
+  if (!q) return null
+  const byId = nodes.find((n) => n.id === q)
+  if (byId) return byId
+  const norm = (s: string) => s.toLowerCase().replace(/\s+/g, '')
+  const t = norm(q)
+  const exact = nodes.find((n) => norm(n.title) === t)
+  if (exact) return exact
+  const contains = nodes.filter((n) => norm(n.title).includes(t) || t.includes(norm(n.title)))
+  if (contains.length) return contains[contains.length - 1]
+  return null
+}
+
 /** 全量 state 快照（SSE `state` 事件 & GET /sessions/:id 共用） */
 export function stateSnapshot(sessionId: string): Record<string, unknown> {
   const row = getSessionRow(sessionId)
@@ -73,9 +111,11 @@ export function stateSnapshot(sessionId: string): Record<string, unknown> {
     narrativeSnapshot: getNarrativeSnapshot(sessionId),
     questions: listQuestions(sessionId),
     plan: getPlan(sessionId),
+    taskHistory: listTaskRecords(sessionId),
     stats,
     phase: row.phase,
     status: row.status,
+    pendingFinal: getPendingFinal(sessionId),
   }
 }
 

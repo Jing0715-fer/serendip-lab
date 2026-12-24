@@ -6,15 +6,16 @@ import type { BoardEdge, BoardNode, NodeKind } from '@/lib/types';
 export type NodePosition = { x: number; y: number };
 export type BoardLayoutMode = 'grid' | 'causal';
 
-/** 语义分层（横向多列）：question → hypothesis → gap → evidence → insight → source */
-const RANK_ORDER: NodeKind[] = ['question', 'hypothesis', 'gap', 'evidence', 'insight', 'source'];
+/** 语义分层（横向多列）：question → hypothesis → gap → evidence → insight → source → topic */
+const RANK_ORDER: NodeKind[] = ['question', 'hypothesis', 'gap', 'evidence', 'insight', 'source', 'topic'];
 
-/** 因果分层（自上而下 4 层）：问题 → 假说/洞见/缺口 → 证据 → 文献源 */
+/** 因果分层（自上而下 5 层）：问题 → 假说/洞见/缺口 → 证据 → 文献源 → 深研课题 */
 const CAUSAL_TIERS: NodeKind[][] = [
   ['question'],
   ['hypothesis', 'insight', 'gap'],
   ['evidence'],
   ['source'],
+  ['topic'],
 ];
 
 // 卡片实际渲染宽 224px、最大高 138px；留出充足走廊空间供图钉红绳穿行且绝不重叠
@@ -150,6 +151,7 @@ export function layoutCausalHierarchy(
     gap: 3,
     evidence: 4,
     source: 5,
+    topic: 6,
   };
 
   const placedX = new Map<string, number>();

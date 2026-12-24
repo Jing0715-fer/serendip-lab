@@ -31,21 +31,27 @@ import { cn } from '@/lib/utils';
 import { agentApi } from '@/lib/agent-api';
 import {
   AGENT_FACE_LABEL,
-  type AgentFace,
-  type LlmSettingsView,
-  type ProviderModelInfo,
-  type ProviderProfileInfo,
-  type LlmTestResult,
-  type WebSearchProvider,
-  type WebSearchTestResult,
+  fmt,
+  useI18n,
+  useT,
+  type Lang,
+} from '@/lib/i18n';
+import type {
+  AgentFace,
+  LlmSettingsView,
+  ProviderModelInfo,
+  ProviderProfileInfo,
+  LlmTestResult,
+  WebSearchProvider,
+  WebSearchTestResult,
 } from '@/lib/types';
 
 const FACE_ORDER: AgentFace[] = ['interviewer', 'planner', 'investigator', 'synthesizer'];
-const FACE_HINT: Record<AgentFace, string> = {
-  interviewer: '对话延迟优先',
-  planner: '任务分解与假说设计',
-  investigator: 'ReAct 循环主脑',
-  synthesizer: '结案叙事与评分',
+const FACE_HINT: Record<AgentFace, Record<Lang, string>> = {
+  interviewer: { zh: '对话延迟优先', en: 'Latency-sensitive dialogue' },
+  planner: { zh: '任务分解与假说设计', en: 'Task decomposition & hypotheses' },
+  investigator: { zh: 'ReAct 循环主脑', en: 'ReAct loop core' },
+  synthesizer: { zh: '综述叙事与评分', en: 'Review narrative & scoring' },
 };
 const WEB_SEARCH_OPTIONS: { id: WebSearchProvider; label: string; hint: string }[] = [
   { id: 'auto', label: '自动降级', hint: 'Tavily → Brave → 内置' },
@@ -55,6 +61,8 @@ const WEB_SEARCH_OPTIONS: { id: WebSearchProvider; label: string; hint: string }
 ];
 
 export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boolean) => void }) {
+  const t = useT();
+  const lang = useI18n((s) => s.lang);
   const [catalog, setCatalog] = useState<ProviderProfileInfo[]>([]);
   const [providerId, setProviderId] = useState('builtin');
   const [model, setModel] = useState('');
@@ -131,9 +139,9 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
         setClearTavilyKey(false);
         setClearBraveKey(false);
       })
-      .catch((e) => toast.error(`读取配置失败：${e.message}`))
+      .catch((e) => toast.error(fmt(t('llm.readFailed'), { msg: e.message })))
       .finally(() => setLoading(false));
-  }, [open]);
+  }, [open, t]);
 
   const profile = catalog.find((p) => p.id === providerId);
   const isBuiltin = providerId === 'builtin';
@@ -149,11 +157,11 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
     async (opts: { manual?: boolean } = {}) => {
       if (!profile || isBuiltin || profile.supportsModelList === false) return;
       if (providerId === 'custom' && !baseUrlOverride.trim()) {
-        if (opts.manual) toast.error('自定义端点需要先填写 Base URL');
+        if (opts.manual) toast.error(t('llm.customUrlFirst'));
         return;
       }
       if (!apiKey.trim() && !keyConfigured && !profile.keyless) {
-        if (opts.manual) toast.error('请先填写 API Key');
+        if (opts.manual) toast.error(t('llm.needKeyFirst'));
         return;
       }
       setFetchingModels(true);
@@ -166,28 +174,28 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
         });
         if (r.ok && r.models.length > 0) {
           setRemoteModels(r.models);
-          setRemoteModelsNote(r.discovered ? `已从 ${profile.displayName} 拉取 ${r.count} 个模型` : null);
+          setRemoteModelsNote(r.discovered ? fmt(t('llm.fetchedNote'), { name: profile.displayName, n: r.count }) : null);
           // 当前选中模型不在列表中 → 切到列表第一个
           const cur = modelInput.trim() || model || profile.defaultModel;
           if (cur && !r.models.some((m) => m.id === cur)) {
             setModel(r.models[0].id);
             setModelInput('');
-            toast.info(`当前模型不在列表中，已切换为 ${r.models[0].id}`);
+            toast.info(fmt(t('llm.notInList'), { model: r.models[0].id }));
           }
         } else {
           setRemoteModels(null);
-          setRemoteModelsNote(r.error ?? '未获取到模型列表，使用内置目录');
-          if (opts.manual) toast.error(`获取模型列表失败：${r.error ?? '未知错误'}`);
+          setRemoteModelsNote(r.error ?? t('llm.noList'));
+          if (opts.manual) toast.error(fmt(t('llm.fetchFailed'), { msg: r.error ?? 'unknown' }));
         }
       } catch (e) {
         setRemoteModels(null);
         setRemoteModelsNote(e instanceof Error ? e.message : String(e));
-        if (opts.manual) toast.error(`获取模型列表失败：${e instanceof Error ? e.message : String(e)}`);
+        if (opts.manual) toast.error(fmt(t('llm.fetchFailed'), { msg: e instanceof Error ? e.message : String(e) }));
       } finally {
         setFetchingModels(false);
       }
     },
-    [profile, isBuiltin, providerId, apiKey, keyConfigured, baseUrlOverride, model, modelInput]
+    [profile, isBuiltin, providerId, apiKey, keyConfigured, baseUrlOverride, model, modelInput, t]
   );
 
   // 自动获取：填完 Key（停止输入 900ms）或切换到无 Key 供应商时触发
@@ -199,8 +207,8 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
     const sig = `${providerId}|${apiKey.trim()}|${baseUrlOverride.trim()}|${keyConfigured ? 'saved' : 'nosaved'}`;
     if (sig === lastAutoSig.current) return;
     lastAutoSig.current = sig;
-    const t = setTimeout(() => void fetchModels(), 900);
-    return () => clearTimeout(t);
+    const timer = setTimeout(() => void fetchModels(), 900);
+    return () => clearTimeout(timer);
   }, [loading, providerId, apiKey, baseUrlOverride, catalog, keyConfigured, fetchModels]);
 
   const buildWebSearchPatch = useCallback(
@@ -234,11 +242,11 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
 
   const save = useCallback(async () => {
     if (!isBuiltin && !profile?.keyless && !keyConfigured && !apiKey.trim()) {
-      toast.error('请填写 API Key，或切回内置网关');
+      toast.error(t('llm.needKey'));
       return;
     }
     if (!isBuiltin && providerId === 'custom' && !baseUrlOverride.trim()) {
-      toast.error('自定义端点需要填写 Base URL');
+      toast.error(t('llm.needUrl'));
       return;
     }
     setSaving(true);
@@ -248,7 +256,9 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
         model: effectiveModel,
         ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
         baseUrlOverride,
-        ...(temperature.trim() === '' ? { temperature: null } : { temperature: Number(temperature) }),
+        ...(temperature.trim() === '' || !Number.isFinite(Number(temperature))
+          ? { temperature: null }
+          : { temperature: Number(temperature) }),
         thinking,
         faceModels,
         webSearch: buildWebSearchPatch(),
@@ -257,10 +267,10 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
       setApiKey('');
       setHasKey(res.settings.hasKey);
       syncWebSearchView(res.settings.webSearch);
-      toast.success('LLM 与 Web 搜索配置已保存，下次调用即生效');
+      toast.success(t('llm.saved'));
       onOpenChange(false);
     } catch (e) {
-      toast.error(`保存失败：${e instanceof Error ? e.message : String(e)}`);
+      toast.error(fmt(t('llm.saveFailed'), { msg: e instanceof Error ? e.message : String(e) }));
     } finally {
       setSaving(false);
     }
@@ -278,6 +288,7 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
     buildWebSearchPatch,
     syncWebSearchView,
     onOpenChange,
+    t,
   ]);
 
   const runTest = useCallback(async () => {
@@ -290,7 +301,9 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
         model: effectiveModel,
         ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
         baseUrlOverride,
-        ...(temperature.trim() === '' ? { temperature: null } : { temperature: Number(temperature) }),
+        ...(temperature.trim() === '' || !Number.isFinite(Number(temperature))
+          ? { temperature: null }
+          : { temperature: Number(temperature) }),
         thinking,
         faceModels,
         webSearch: buildWebSearchPatch(),
@@ -347,7 +360,7 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
               </div>
               <div className="min-w-0">
                 <DialogTitle className="font-display text-[15px] font-bold leading-tight text-stone-800 dark:text-stone-100">
-                  LLM 与检索配置
+                  {t('llm.title')}
                 </DialogTitle>
                 <p className="mt-0.5 truncate text-[11px] text-stone-500 dark:text-stone-400">
                   {profile?.displayName ?? providerId}
@@ -404,8 +417,8 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-stone-700 dark:text-stone-200">
                     <PlugZap size={13} className="text-[#a3450f] dark:text-amber-400" />
-                    供应商
-                    <span className="text-[11px] font-normal text-stone-400">（{catalog.length} 家可选）</span>
+                    {t('llm.provider')}
+                    <span className="text-[11px] font-normal text-stone-400">（{fmt(t('llm.providerCount'), { n: catalog.length })}）</span>
                   </div>
                   {profile?.docsUrl && (
                     <a
@@ -414,7 +427,7 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-800 underline-offset-2 hover:underline dark:text-emerald-400"
                     >
-                      获取 {profile.displayName} API Key <ExternalLink size={10} />
+                      {t('llm.getKey')} <ExternalLink size={10} />
                     </a>
                   )}
                 </div>
@@ -454,7 +467,7 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
                           {selected && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#a3450f] dark:bg-amber-400" />}
                         </div>
                         <div className="mt-0.5 truncate text-[10px] text-stone-400">
-                          {p.keyless ? '无需 Key' : p.models.length ? `${p.models.length} 个模型` : '自定义 URL + Key'}
+                          {p.keyless ? t('llm.keyless') : p.models.length ? fmt(t('llm.modelsCount'), { n: p.models.length }) : t('llm.urlKey')}
                         </div>
                       </button>
                     );
@@ -474,14 +487,14 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
                   {/* 模型 */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between text-[12px] font-medium text-stone-700 dark:text-stone-200">
-                      <span>模型</span>
-                      {isBuiltin && <span className="text-[10.5px] font-normal text-stone-400">内置网关固定</span>}
+                      <span>{t('llm.model')}</span>
+                      {isBuiltin && <span className="text-[10.5px] font-normal text-stone-400">{t('llm.builtinNote')}</span>}
                     </div>
                     <div className="flex gap-1.5">
                       {models.length > 0 ? (
                         <Select value={model || profile?.defaultModel || ''} onValueChange={(v) => { setModel(v); setModelInput(''); }}>
                           <SelectTrigger className="h-9 min-w-0 flex-1 border-stone-300 bg-white text-[12.5px] dark:border-stone-700 dark:bg-stone-800/80">
-                            <SelectValue placeholder="选择模型" />
+                            <SelectValue placeholder={t('llm.selectModel')} />
                           </SelectTrigger>
                           <SelectContent className="max-h-72 border-stone-300 bg-[#fdfaf1] dark:border-stone-700 dark:bg-stone-900">
                             {models.map((m) => (
@@ -496,7 +509,7 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
                         <Input
                           value={modelInput || model}
                           onChange={(e) => setModelInput(e.target.value)}
-                          placeholder="如 deepseek-chat / gpt-4o"
+                          placeholder={t('llm.modelPh')}
                           className="h-9 min-w-0 flex-1 border-stone-300 bg-white font-mono text-[12px] dark:border-stone-700 dark:bg-stone-800/80"
                         />
                       )}
@@ -510,7 +523,7 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
                           disabled={fetchingModels}
                         >
                           {fetchingModels ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
-                          拉取
+                          {t('llm.fetchList')}
                         </Button>
                       )}
                     </div>
@@ -518,7 +531,7 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
                       <Input
                         value={modelInput}
                         onChange={(e) => setModelInput(e.target.value)}
-                        placeholder="或手填自定义模型 ID（覆盖上方选择）"
+                        placeholder={t('llm.manualModel')}
                         className="h-8 border-stone-300/80 bg-white/80 font-mono text-[11.5px] dark:border-stone-700 dark:bg-stone-800/60"
                       />
                     )}
@@ -533,7 +546,7 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between text-[12px] font-medium text-stone-700 dark:text-stone-200">
                       <span className="flex items-center gap-1">
-                        <Thermometer size={12} className="text-[#a3450f] dark:text-amber-400" /> 采样温度
+                        <Thermometer size={12} className="text-[#a3450f] dark:text-amber-400" /> {t('llm.temperature')}
                       </span>
                       <span className="text-[10.5px] font-normal text-stone-400">调查建议 0.2–0.7</span>
                     </div>
@@ -541,7 +554,7 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
                       <Input
                         value={temperature}
                         onChange={(e) => setTemperature(e.target.value)}
-                        placeholder="留空 = 默认"
+                        placeholder={t('llm.tempPh')}
                         inputMode="decimal"
                         className="h-9 w-28 border-stone-300 bg-white text-[12.5px] tabular-nums dark:border-stone-700 dark:bg-stone-800/80"
                       />
@@ -575,11 +588,11 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between gap-2 text-[12px] font-medium text-stone-700 dark:text-stone-200">
                         <span className="flex items-center gap-1">
-                          <KeyRound size={12} className="text-[#a3450f] dark:text-amber-400" /> API Key
+                          <KeyRound size={12} className="text-[#a3450f] dark:text-amber-400" /> {t('llm.apiKey')}
                         </span>
                         {keyConfigured && (
                           <span className="rounded-full bg-emerald-100/90 px-2 py-0.5 text-[10px] font-medium text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300">
-                            已配置（可覆盖）
+                            {t('llm.keyConfigured')}
                           </span>
                         )}
                       </div>
@@ -587,12 +600,12 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
                         type="password"
                         value={apiKey}
                         onChange={(e) => setApiKey(e.target.value)}
-                        placeholder={profile?.keyless ? '本地服务无需 Key，可留空' : `sk-…（${profile?.apiKeyEnv || '环境变量兜底'}）`}
+                        placeholder={profile?.keyless ? t('llm.keyPhKeyless') : fmt(t('llm.keyPh'), { env: profile?.apiKeyEnv || (lang === 'zh' ? '环境变量兜底' : 'env fallback') })}
                         className="h-9 border-stone-300 bg-white font-mono text-[12px] dark:border-stone-700 dark:bg-stone-800/80"
                         autoComplete="off"
                       />
                       <p className="text-[10.5px] leading-snug text-stone-400">
-                        仅存本机 SQLite，填完后自动拉取模型列表；留空读取 {profile?.apiKeyEnv || '环境变量'}。
+                        {fmt(t('llm.keyNote'), { env: profile?.apiKeyEnv || '—' })}
                       </p>
                     </div>
                   )}
@@ -601,7 +614,7 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
                   {!isBuiltin && (
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between text-[12px] font-medium text-stone-700 dark:text-stone-200">
-                        <span>Base URL</span>
+                        <span>{t('llm.baseUrl')}</span>
                         <span className="text-[10.5px] font-normal text-stone-400">
                           {providerId === 'custom' ? '必填' : '可选覆盖'}
                         </span>
@@ -613,7 +626,7 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
                         className="h-9 border-stone-300 bg-white font-mono text-[12px] dark:border-stone-700 dark:bg-stone-800/80"
                       />
                       <p className="text-[10.5px] leading-snug text-stone-400">
-                        {providerId === 'custom' ? 'OpenAI 兼容端点（/chat/completions）' : '留空使用默认地址，支持代理或私有部署'}
+                        {providerId === 'custom' ? t('llm.urlNoteCustom') : t('llm.urlNoteDefault')}
                       </p>
                     </div>
                   )}
@@ -625,7 +638,7 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
                 <div className="flex flex-wrap items-center justify-between gap-1.5">
                   <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-stone-700 dark:text-stone-200">
                     <Brain size={13} className="text-[#a3450f] dark:text-amber-400" />
-                    分角色模型路由与长链推理
+                    {t('llm.thinking')}
                   </div>
                   {providerId === 'anthropic' ? (
                     <span className="text-[10.5px] text-emerald-700 dark:text-emerald-400">
@@ -647,18 +660,18 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
                       <div className="flex items-center justify-between gap-2">
                         <div className="min-w-0 leading-tight">
                           <div className="text-[12.5px] font-medium text-stone-700 dark:text-stone-200">
-                            {AGENT_FACE_LABEL[face]}
+                            {AGENT_FACE_LABEL[face][lang]}
                           </div>
                           <div className="mt-0.5 truncate text-[10.5px] text-stone-400">
-                            {FACE_HINT[face]}
+                            {FACE_HINT[face][lang]}
                           </div>
                         </div>
                         <Switch
                           checked={thinking[face]}
-                          onCheckedChange={(v) => setThinking((t) => ({ ...t, [face]: v }))}
+                          onCheckedChange={(v) => setThinking((tt) => ({ ...tt, [face]: v }))}
                           disabled={!supportsThinking}
-                          aria-label={`${AGENT_FACE_LABEL[face]} thinking 开关`}
-                          title={supportsThinking ? '长链推理开关' : '仅内置网关与 Anthropic 支持独立开关'}
+                          aria-label={`${AGENT_FACE_LABEL[face][lang]} thinking`}
+                          title={supportsThinking ? '长链推理开关' : t('llm.thinkingNote')}
                         />
                       </div>
                       {!isBuiltin && (
@@ -691,12 +704,12 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
                   <div className="min-w-0">
                     {testResult.ok ? (
                       <>
-                        连接正常 · <span className="font-mono">{testResult.model}</span> · {testResult.latencyMs}ms
-                        {testResult.reply ? <span className="text-stone-500 dark:text-stone-400"> · 回复「{testResult.reply.slice(0, 28)}」</span> : null}
+                        {fmt(t('llm.testOk'), { model: testResult.model, ms: testResult.latencyMs })}
+                        {testResult.reply ? <span className="text-stone-500 dark:text-stone-400">{fmt(t('llm.testReply'), { reply: testResult.reply.slice(0, 28) })}</span> : null}
                       </>
                     ) : (
                       <>
-                        连接失败 · {testResult.provider}/{testResult.model}
+                        {fmt(t('llm.testFailed'), { provider: testResult.provider, model: testResult.model })}
                         {testResult.error ? <div className="mt-0.5 break-all text-[11px] text-red-700 dark:text-red-300">{testResult.error}</div> : null}
                       </>
                     )}
@@ -927,7 +940,7 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
                 disabled={testing || loading}
               >
                 {testing ? <Loader2 size={13} className="animate-spin" /> : <PlugZap size={13} className="text-[#a3450f] dark:text-amber-400" />}
-                测试模型连接
+                {t('llm.test')}
               </Button>
             ) : (
               <Button
@@ -951,7 +964,7 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
               onClick={() => onOpenChange(false)}
               className="h-8 border-stone-300 bg-white text-[12.5px] dark:border-stone-700 dark:bg-stone-800"
             >
-              取消
+              {t('llm.cancel')}
             </Button>
             <Button
               size="sm"
@@ -960,7 +973,7 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
               className="h-8 bg-gradient-to-b from-[#a3481a] to-[#873812] px-4 text-[12.5px] font-medium text-amber-50 shadow-xs hover:from-[#913e15] hover:to-[#752f0e]"
             >
               {saving ? <Loader2 size={13} className="mr-1 animate-spin" /> : null}
-              保存配置
+              {t('llm.save')}
             </Button>
           </div>
         </DialogFooter>

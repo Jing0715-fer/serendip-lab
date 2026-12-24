@@ -62,8 +62,8 @@ export const EXTERNAL_TOOLS: ToolSpec[] = [
   {
     name: 'pubmed_fetch',
     params: '{pmids: string[]}（≤5 个）',
-    usage: '获取 PubMed 文章完整摘要（配合 pubmed_search 的 pmid 深读，单篇最多 3500 字符）',
-    returns: '{articles:[{pmid,title,abstract}]}',
+    usage: '获取 PubMed 文章完整摘要，并自动尝试补齐 EuropePMC 开放获取全文（前 3 篇自动补 fullText 字段）',
+    returns: '{articles:[{pmid,title,abstract,fullText?}], note}',
     parameters: {
       type: 'object',
       properties: {
@@ -511,9 +511,9 @@ export function toolsDoc(includeGraph: boolean): string {
   const lines = EXTERNAL_TOOLS.map((t) => `- ${t.name} | 参数 ${t.params} | 用途：${t.usage} | 返回：${t.returns}`)
   if (includeGraph) {
     lines.push(
-      '- add_evidence | 参数 {kind: question/hypothesis/evidence/insight/source/gap, title(≤60字), content(≤400字), detail?(≤1200字，2-4句向用户解释该证据的含义与重要性), sourceUrl?(原文链接), sourceRef?(可识别格式如 PMID:123456 / DOI:10.x / UniProt:P04406), tags?, confidence?(0-1)} | 用途：把确认的事实/假说/洞见钉上证据墙（不消耗检索步数） | 返回：{ok, nodeId}',
+      '- add_evidence | 参数 {kind: question/hypothesis/evidence/insight/source/gap, title(≤60字), content(≤400字), detail?(≤1200字，2-4句向用户解释该证据的含义与重要性), sourceUrl?(原文链接), sourceRef?(可识别格式如 PMID:123456 / DOI:10.x / UniProt:P04406), tags?, confidence?(0-1), level?(user|rct|cohort|animal|invitro|computational)} | 用途：把确认的事实/假说/洞见钉上证据墙（不消耗检索步数） | 返回：{ok, nodeId}',
       '- link_evidence | 参数 {from: 节点id或标题, to: 节点id或标题, relation: supports/contradicts/relates/derives/answers, label?} | 用途：连接证据与假说/问题（不消耗检索步数） | 返回：{ok} 或 {error, candidates}',
-      '- update_evidence | 参数 {title, patch:{confidence?, content?, status?, tags?}} | 用途：更新已有证据（不消耗检索步数） | 返回：{ok}',
+      '- update_evidence | 参数 {title, patch:{confidence?, content?, status?, level?, tags?}} | 用途：更新已有证据（不消耗检索步数） | 返回：{ok}',
       '- note_gap | 参数 {question, why} | 用途：记录未解之谜/空白（不消耗检索步数） | 返回：{ok, nodeId}',
       '- batch_graph_ops | 参数 {ops:[{op:add_evidence|link_evidence|update_evidence|note_gap, ...}]} | 用途：一次性批量落墙与建边（推荐，不消耗检索步数） | 返回：{ok, results}',
       '- read_artifact | 参数 {artifactId, offset?:0, limit?:4000} | 用途：分段读取被截断落盘的超长工具观察（不消耗检索步数） | 返回：{artifactId, content, hasMore}',

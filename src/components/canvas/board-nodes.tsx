@@ -1,7 +1,6 @@
 'use client';
 
-// 证据墙六种卡片节点 + nodeTypes 映射（优化：React.memo 降渲染开销 + 柔和微倾角 + 筛选淡化态）
-// 视觉契约：暖纸质卡片 + 精细图钉 + 核验徽章
+// 证据墙七种卡片节点 + nodeTypes 映射（React.memo 降渲染开销 + 证据等级徽章 + 深研课题卡）
 
 import { memo, type CSSProperties } from 'react';
 import { Handle, Position, type Node, type NodeProps } from '@xyflow/react';
@@ -10,6 +9,7 @@ import {
   Check,
   CircleHelp,
   FileQuestion,
+  FlaskConical,
   Lightbulb,
   Microscope,
   Newspaper,
@@ -17,17 +17,21 @@ import {
   ShieldCheck,
   Sparkles,
   Star,
+  Telescope,
   type LucideIcon,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { resolveCitationUrl } from '@/lib/citation';
-import type { BoardNode, NodeKind } from '@/lib/types';
+import { EVIDENCE_LEVEL_LABEL, fmt, NODE_KIND_LABEL, useI18n, useT } from '@/lib/i18n';
+import { useStudio } from '@/store/studio';
+import type { BoardNode, EvidenceLevel, NodeKind } from '@/lib/types';
 import { useNodeHoverDimmed } from './board-focus-store';
 
-/** 节点 data：把 BoardNode 整体塞进 React Flow 的 data，外加 live / dimmed / 多选 / 标签筛选标记 */
+/** 节点 data：把 BoardNode 整体塞进 React Flow 的 data，外加 live / dimmed / hit / 多选 / 标签筛选标记 */
 export type BoardNodeData = BoardNode & {
   live?: boolean;
   dimmed?: boolean;
+  hit?: boolean;
   selectMode?: boolean;
   multiSelected?: boolean;
   activeTagSet?: Set<string> | null;
@@ -49,6 +53,7 @@ const KIND_ICON: Record<NodeKind, LucideIcon> = {
   insight: Sparkles,
   source: Newspaper,
   gap: FileQuestion,
+  topic: Telescope,
 };
 
 const PIN_CLASS: Record<NodeKind, string> = {
@@ -58,9 +63,10 @@ const PIN_CLASS: Record<NodeKind, string> = {
   insight: 'ev-pin--brass',
   source: 'ev-pin--gray',
   gap: 'ev-pin--brass',
+  topic: 'ev-pin--gold',
 };
 
-/** 六种卡片的主题色（MiniMap 与图例共用） */
+/** 七种卡片的主题色（MiniMap 与图例共用）；topic 用重琥珀，在软木板上最醒目 */
 export const KIND_COLOR: Record<NodeKind, string> = {
   question: '#f4d57a',
   hypothesis: '#bce2cf',
@@ -68,6 +74,16 @@ export const KIND_COLOR: Record<NodeKind, string> = {
   insight: '#f7c89c',
   source: '#ece9e1',
   gap: '#fffbf0',
+  topic: '#d97706',
+};
+
+export const EVIDENCE_LEVEL_COLOR: Record<EvidenceLevel, string> = {
+  user: '#8b5cf6',
+  rct: '#10b981',
+  cohort: '#14b8a6',
+  animal: '#f59e0b',
+  invitro: '#f97316',
+  computational: '#78716c',
 };
 
 function areCardPropsEqual(
@@ -85,11 +101,13 @@ function areCardPropsEqual(
     a.sourceRef === b.sourceRef &&
     a.sourceUrl === b.sourceUrl &&
     a.confidence === b.confidence &&
+    a.level === b.level &&
     a.starred === b.starred &&
     a.status === b.status &&
     a.tags === b.tags &&
     a.live === b.live &&
     a.dimmed === b.dimmed &&
+    a.hit === b.hit &&
     a.selectMode === b.selectMode &&
     a.multiSelected === b.multiSelected &&
     a.activeTagSet === b.activeTagSet &&
@@ -100,19 +118,21 @@ function areCardPropsEqual(
 const CardBase = memo(function CardBase({ id, data, selected }: NodeProps<EvidenceFlowNode>) {
   const hoverDimmed = useNodeHoverDimmed(id);
   const kind: NodeKind = data.kind;
+  const lang = useI18n((s) => s.lang);
+  const t = NODE_KIND_LABEL[kind][lang];
   const Icon = KIND_ICON[kind];
   const tilt = tiltOf(id);
   const live = data.live === true;
   const dimmed = data.dimmed === true || hoverDimmed;
   const selectMode = data.selectMode === true;
   const multiSelected = data.multiSelected === true;
-  const rawTags = Array.isArray(data.tags) ? data.tags.map((t) => t.trim()).filter(Boolean) : [];
+  const rawTags = Array.isArray(data.tags) ? data.tags.map((tag) => tag.trim()).filter(Boolean) : [];
   const isUnverifiedRef = rawTags.includes('unverified-ref');
-  const visibleTags = rawTags.filter((t) => t !== 'unverified-ref');
+  const visibleTags = rawTags.filter((tag) => tag !== 'unverified-ref');
   const activeTagSet = data.activeTagSet ?? null;
   const isCitedEvidence = (kind === 'evidence' || kind === 'source') && Boolean(data.sourceRef);
   const sourceHref = resolveCitationUrl(data.sourceRef, data.sourceUrl);
-  const hasMeta = Boolean(data.sourceRef || data.confidence != null || data.starred);
+  const hasMeta = Boolean((data.level && kind === 'evidence') || data.sourceRef || data.confidence != null || data.starred);
 
   const card = (
     <article
@@ -123,6 +143,7 @@ const CardBase = memo(function CardBase({ id, data, selected }: NodeProps<Eviden
         selected && !selectMode && 'is-selected',
         live && 'is-live',
         dimmed && 'is-dimmed',
+        data.hit && 'is-hit',
         selectMode && 'cursor-pointer',
         multiSelected && 'ring-2 ring-[#9a4419] ring-offset-2 ring-offset-[#d9c7ad] shadow-md dark:ring-amber-400 dark:ring-offset-stone-900'
       )}
@@ -187,7 +208,7 @@ const CardBase = memo(function CardBase({ id, data, selected }: NodeProps<Eviden
           {visibleTags.length > 3 && (
             <span
               className="rounded-full bg-stone-500/15 px-1.5 py-[1px] text-[9.5px] font-medium text-stone-600 dark:text-stone-300"
-              title={visibleTags.slice(3).map((t) => `#${t}`).join('、')}
+              title={visibleTags.slice(3).map((tag) => `#${tag}`).join('、')}
             >
               +{visibleTags.length - 3}
             </span>
@@ -197,6 +218,11 @@ const CardBase = memo(function CardBase({ id, data, selected }: NodeProps<Eviden
 
       {hasMeta && (
         <footer className="ev-card__meta">
+          {data.level && kind === 'evidence' && (
+            <span className={`ev-level ev-level--${data.level}`} title={EVIDENCE_LEVEL_LABEL[data.level][lang]}>
+              {EVIDENCE_LEVEL_LABEL[data.level][lang]}
+            </span>
+          )}
           {data.sourceRef ? (
             sourceHref ? (
               <a
@@ -246,7 +272,7 @@ const CardBase = memo(function CardBase({ id, data, selected }: NodeProps<Eviden
       )}
 
       {/* 待查角标（gap 专属） */}
-      {kind === 'gap' && <span className="ev-gap-flag">待查</span>}
+      {kind === 'gap' && <span className="ev-gap-flag">{t}</span>}
     </article>
   );
 
@@ -267,6 +293,116 @@ const CardBase = memo(function CardBase({ id, data, selected }: NodeProps<Eviden
   return <div className="ev-node">{card}</div>;
 }, areCardPropsEqual);
 
+/* 深研课题卡（Task 14）：引擎的最终产出，视觉权重最高。
+ * 金箔质感 + 琥珀光晕 + 望远镜图钉 + 评分 chips（tags 承载）+ 推荐徽标（starred），
+ * 卡面更宽更醒目；tags 由后端写入（新颖/可行/影响评分）。 */
+export function TopicNode({ id, data, selected }: NodeProps<EvidenceFlowNode>) {
+  const lang = useI18n((s) => s.lang);
+  const t = useT();
+  const exploration = useStudio((s) => s.explorations[id] ?? null);
+  const exploreBusy = useStudio((s) => s.exploreBusy[id] ?? null);
+  const openExplore = useStudio((s) => s.openExplore);
+  const kindLabel = NODE_KIND_LABEL.topic[lang];
+  const Icon = KIND_ICON.topic;
+  const tilt = tiltOf(id);
+  const live = data.live === true;
+  const tags = (data.tags ?? []).filter(Boolean).slice(0, 3);
+  const detail = data.detail?.trim() ?? '';
+  const recommended = data.starred === true;
+
+  return (
+    <motion.div
+      className="ev-node"
+      initial={live ? { scale: 0.6, rotate: -9, opacity: 0, y: -14 } : false}
+      animate={{ scale: 1, rotate: 0, opacity: 1, y: 0 }}
+      transition={
+        live
+          ? { type: 'spring', stiffness: 260, damping: 15, mass: 0.9 }
+          : { duration: 0 }
+      }
+    >
+      <article
+        style={{ '--tilt': `${tilt.toFixed(2)}deg` } as CSSProperties}
+        className={cn(
+          'ev-card',
+          'ev-card--topic',
+          selected && 'is-selected',
+          live && 'is-live',
+          data.dimmed && 'is-dimmed',
+          data.hit && 'is-hit'
+        )}
+      >
+        {/* 金色大图钉 */}
+        <span className={cn('ev-pin', PIN_CLASS.topic)} aria-hidden="true" />
+
+        <Handle type="target" position={Position.Left} className="ev-handle" />
+        <Handle type="source" position={Position.Right} className="ev-handle" />
+
+        {/* 底纹水印：望远镜 */}
+        <Icon className="ev-card__watermark" aria-hidden="true" />
+
+        <div className="ev-card__inner">
+          <header className="ev-card__head">
+            <Icon className="ev-card__glyph" size={13} strokeWidth={2.2} aria-hidden="true" />
+            <h4 className="ev-card__title ev-topic-title">{data.title}</h4>
+            <span className="ev-kind-chip ev-kind-chip--topic">{kindLabel}</span>
+          </header>
+          <p className="ev-card__body ev-topic-body">{data.content}</p>
+
+          {detail && (
+            <p className="ev-card__detail">
+              <span className="ev-card__detail-mark" aria-hidden="true">❝</span>
+              {detail}
+            </p>
+          )}
+
+          {/* 评分 chips（后端写入 tags：新颖 n / 可行 n / 影响 n） */}
+          {tags.length > 0 && (
+            <div className="ev-card__tags ev-topic-tags">
+              {tags.map((tag) => (
+                <span key={tag} className="ev-tag ev-tag--topic">
+                  {tag}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* 推荐深挖徽标（starred 由后端在 recommended=true 时置位） */}
+        {recommended && (
+          <span className="ev-topic-ribbon" title={t('topic.recommended')}>
+            <Star size={10} strokeWidth={0} fill="currentColor" aria-hidden="true" />
+            {t('topic.recommended')}
+          </span>
+        )}
+
+        {/* 探索方案入口（Task 16）：生成具体方案 → 反馈结果 → 继续推导闭环 */}
+        <div className="ev-topic-explore">
+          <button
+            type="button"
+            title={t('topic.exploreOpen')}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              openExplore(id);
+            }}
+            className="ev-topic-explore-btn"
+          >
+            {exploreBusy ? (
+              <span className="ev-explore-spin" aria-hidden="true">⏳</span>
+            ) : (
+              <FlaskConical size={10} strokeWidth={2.4} aria-hidden="true" />
+            )}
+            {exploration && exploration.rounds.length > 0
+              ? fmt(t('topic.exploreRounds'), { n: exploration.rounds.length })
+              : t('topic.explore')}
+          </button>
+        </div>
+      </article>
+    </motion.div>
+  );
+}
+
 /** 模块级常量：避免每次渲染重建导致 React Flow 报错 */
 export const nodeTypes = {
   question: CardBase,
@@ -275,4 +411,5 @@ export const nodeTypes = {
   insight: CardBase,
   source: CardBase,
   gap: CardBase,
+  topic: TopicNode,
 } as const;

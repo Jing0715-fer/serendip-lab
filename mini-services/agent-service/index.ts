@@ -2,22 +2,24 @@
 import {
   createSession, getSessionRow, mapSessionFull, listSessionSummaries, deleteSession,
   updateSessionFields, listMessages, listNodes, listEdges, listQuestions, getPlan,
-  listActivity, insertNode, insertEdge, insertEdgesBatch, deleteEdge, insertMessage, insertActivity,
+  listActivity, listActivityPage, insertNode, insertEdge, insertEdgesBatch, deleteEdge, insertMessage, insertActivity,
   setNodePositions, updateNode, deleteNode, batchUpdateNodes, getBudget, saveBudget,
-  computeStats, touchSession, getDirections, updateExperimentMatrixRow, importSessionSnapshot,
+  computeStats, touchSession, getDirections, listExplorations, listTaskRecords, updateExperimentMatrixRow, importSessionSnapshot,
   mergeNodes, mergeNodeGroups, searchCrossSessionNodes, importNodesFromSessions, buildGlobalEntityIndex,
   getNarrativeSnapshot,
   NODE_KINDS, EDGE_RELATIONS, EXPERIMENT_VERIFY_STATUSES,
   type GlobalEntityCategory,
 } from './src/db'
 import { broadcast, makeSseResponse } from './src/emitter'
-import { AgentRuntime, stateSnapshot } from './src/runtime'
+import { AgentRuntime, stateSnapshot, sweepPendingFinals } from './src/runtime'
 import { seedDemoSession } from './src/seed'
 import { generateDirections, directionsRunning } from './src/directions'
 import { refreshNarrativeOnly, narrativeRefreshing } from './src/narrative-refresh'
 import { scanRecentLiterature } from './src/literature-watch'
 import { runBoardHealthCheck, applyBoardHealthFixes } from './src/board-health'
 import { parseLocalFileToCandidates } from './src/local-import'
+import { generateExplorePlan, submitExploreFeedback, regenerateExplorePlan, exploreJobOf } from './src/explore'
+import { getSessionLang, setSessionLang, normLang, noticeFor } from './src/lang'
 import { sleep, clamp } from './src/util'
 import {
   PROVIDER_CATALOG,
@@ -73,9 +75,14 @@ function sessionFullPayload(id: string) {
     narrativeSnapshot: getNarrativeSnapshot(id),
     questions: listQuestions(id),
     plan: getPlan(id),
+    // Task 30 P1-①：跨轮任务历史（前轮已完成任务不再随 savePlan 覆盖丢失）
+    taskHistory: listTaskRecords(id),
     directions: getDirections(id),
+    explorations: listExplorations(id),
     stats,
-    activity: listActivity(id, 120),
+    activity: listActivity(id, 240),
+    // Task 29 P1-③：初始加载只携带尾部 240 条，hasMore 供前端「加载更早」按钮判定
+    activityMore: listActivityPage(id, null, 1).total > 240,
   }
 }
 
@@ -86,20 +93,22 @@ async function handleChat(id: string, request: Request) {
   const body = await readBody(request)
   const text = String(body.text || '').trim()
   if (!text) return errJson('缺少 text', 400)
+  if (body.lang) setSessionLang(id, normLang(body.lang))
 
   const runtime = AgentRuntime.get(id)
 
   // 1) awaiting_user：用户回复即答案 → 注入并恢复
   if (row.phase === 'awaiting_user') {
-    const msg = insertMessage(id, { role: 'user', kind: 'chat', content: text })
-    broadcast(id, 'message', msg)
     const injected = runtime.injectUserAnswer(text)
-    if (!injected) {
-      // runtime 不在等待（如服务重启后）：转为 steer 入队
-      insertMessage(id, { role: 'user', kind: 'steer', content: text })
-      runtime.steeringQueue.push(text)
+    if (injected) {
+      const msg = insertMessage(id, { role: 'user', kind: 'chat', content: text })
+      broadcast(id, 'message', msg)
+      return json({ ok: true, mode: 'queued' })
     }
-    return json({ ok: true, mode: 'queued' })
+    // P1 修复：runtime 不在等待（服务重启后 DB 残留 awaiting_user）→ 复位为访谈态走下方链路，
+    // 不再重复插 steer 消息（旧逻辑同一句话先插 chat 再插 steer，聊天窗出现两条且 phase 永久卡死）
+    updateSessionFields(id, { phase: 'interview', status: 'idle' })
+    broadcast(id, 'phase', { phase: 'interview', status: 'idle' })
   }
 
   // 2) 调查类 phase：steer 入队
@@ -109,7 +118,7 @@ async function handleChat(id: string, request: Request) {
     const notice = insertMessage(id, {
       role: 'system',
       kind: 'notice',
-      content: '已加入调查线索队列，Agent 将在检查点纳入',
+      content: noticeFor(getSessionLang(id), 'steerQueued'),
     })
     broadcast(id, 'message', notice)
     touchSession(id)
@@ -122,7 +131,7 @@ async function handleChat(id: string, request: Request) {
   void runtime.interviewTurn(text).catch((e) => {
     console.error('[interviewTurn]', e)
     try {
-      const errMsg = insertMessage(id, { role: 'assistant', kind: 'notice', content: '（访谈者思考暂时不可用，请稍后重试）' })
+      const errMsg = insertMessage(id, { role: 'assistant', kind: 'notice', content: noticeFor(getSessionLang(id), 'interviewerUnavailable') })
       broadcast(id, 'message', errMsg)
     } catch { /* ignore */ }
   })
@@ -134,12 +143,14 @@ async function handleResearch(id: string, request: Request) {
   const row = getSessionRow(id)
   if (!row) return errJson('session not found', 404)
   const body = await readBody(request)
+  if (body.lang) setSessionLang(id, normLang(body.lang))
   const focus = body.focus ? String(body.focus).trim().slice(0, 500) : undefined
-  const maxSteps = clamp(Math.round(Number(body.maxSteps) || 40), 1, 200)
-  const maxMinutes = clamp(Math.round(Number(body.maxMinutes) || 15), 1, 240)
+  // Task 27：默认预算 40/15 → 48/20（与 AUTO_START_BUDGET / 前端标准档对齐——时间取代步数成为瓶颈）
+  const maxSteps = clamp(Math.round(Number(body.maxSteps) || 48), 1, 200)
+  const maxMinutes = clamp(Math.round(Number(body.maxMinutes) || 20), 1, 240)
 
   const existing = AgentRuntime.find(id)
-  if (existing?.running && !existing.paused) return errJson('agent_busy', 409)
+  if (existing?.running && !existing.isPaused()) return errJson('agent_busy', 409)
 
   // 已暂停的旧循环 → stop 收尾后自动开启新一轮（异步，不阻塞响应）
   void (async () => {
@@ -151,6 +162,16 @@ async function handleResearch(id: string, request: Request) {
       const rt = AgentRuntime.get(id)
       if (rt.running) {
         for (let i = 0; i < 600 && rt.running; i++) await sleep(200)
+      }
+      // P2 修复：120s 后旧循环仍未收尾（如超长综合叠 429 退避）→ 向前端报错而非静默丢弃
+      if (rt.running) {
+        const lang = getSessionLang(id)
+        broadcast(id, 'error', {
+          message: lang === 'en'
+            ? 'The previous run is still wrapping up — please try starting again in a minute.'
+            : '上一轮研究仍在收尾，请稍候一分钟再启动。',
+        })
+        return
       }
       console.log(`[research] session=${id} focus=${focus || '(auto)'} maxSteps=${maxSteps} maxMinutes=${maxMinutes}`)
       await rt.start(focus, maxSteps, maxMinutes)
@@ -171,11 +192,11 @@ function handleControl(id: string, body: any) {
       rt?.pause()
       return json({ ok: true })
     case 'resume': {
-      if (rt?.running && rt.paused) {
+      if (rt?.running && rt.isPaused()) {
         rt.resume()
         return json({ ok: true })
       }
-      if (rt?.running && !rt.paused) return errJson('agent_not_paused', 400)
+      if (rt?.running && !rt.isPaused()) return errJson('agent_not_paused', 400)
       // runtime 已丢失（进程重启/热重载）但 DB 仍是 paused → 等效于再次启动调查（planner 续查已有证据墙）
       const row = getSessionRow(id)
       if (row && (row.status === 'paused' || row.status === 'interrupted')) {
@@ -294,8 +315,9 @@ const server = Bun.serve({
       if (method === 'POST') {
         const body = await readBody(request)
         if (body.demo === true) {
-          const sid = seedDemoSession()
-          console.log(`[seed] demo session created: ${sid}`)
+          const lang = normLang(body.lang)
+          const sid = seedDemoSession(lang)
+          console.log(`[seed] demo session created: ${sid} (lang=${lang})`)
           return json({
             session: mapSessionFull(getSessionRow(sid)!),
             nodes: listNodes(sid),
@@ -304,7 +326,8 @@ const server = Bun.serve({
             narrative: getSessionRow(sid)!.narrative,
           })
         }
-        const row = createSession(body.title ? String(body.title).slice(0, 80) : undefined)
+        const lang = normLang(body.lang)
+        const row = createSession(body.title ? String(body.title).slice(0, 80) : undefined, lang)
         return json({
           session: mapSessionFull(row),
           nodes: [],
@@ -512,8 +535,20 @@ const server = Bun.serve({
       return makeSseResponse(request, id, row.phase, row.status)
     }
 
+    // --- /api/agent/sessions/:id/activity（Task 29 P1-③：活动日志分页，向更早翻页） ---
+    const actMatch = path.match(/^\/api\/agent\/sessions\/([^/]+)\/activity$/)
+    if (actMatch && method === 'GET') {
+      const id = actMatch[1]
+      if (!getSessionRow(id)) return errJson('session not found', 404)
+      const beforeRaw = Number(url.searchParams.get('before'))
+      const before = Number.isFinite(beforeRaw) && beforeRaw > 0 ? beforeRaw : null
+      const limitRaw = Number(url.searchParams.get('limit'))
+      const limit = Number.isFinite(limitRaw) ? clamp(Math.round(limitRaw), 1, 500) : 100
+      return json(listActivityPage(id, before, limit))
+    }
+
     // --- /api/agent/sessions/:id 子操作 ---
-    const subMatch = path.match(/^\/api\/agent\/sessions\/([^/]+)(?:\/(chat|research|control|notes|layout|star|directions|merge|merge-batch|extend|edges|import-nodes))?$/)
+    const subMatch = path.match(/^\/api\/agent\/sessions\/([^/]+)(?:\/(chat|research|control|notes|layout|star|directions|explorations|resynthesize|finalize|merge|merge-batch|extend|edges|import-nodes))?$/)
     if (subMatch) {
       const id = subMatch[1]
       const action = subMatch[2]
@@ -533,8 +568,9 @@ const server = Bun.serve({
           return json({ ok: true })
         }
         if (method === 'DELETE') {
-          const rt = AgentRuntime.find(id)
-          rt?.stop()
+          // P2 修复：stop + 从 runtimes Map 移除（Map 只增不减会造成长驻进程内存缓慢增长；
+          // 旧实例异步收尾时对已删会话的孤儿写入无外键约束、无订阅者，无副作用）
+          AgentRuntime.dispose(id)
           deleteSession(id)
           console.log(`[session] deleted: ${id}`)
           return json({ ok: true })
@@ -548,6 +584,8 @@ const server = Bun.serve({
       // 深研方向：异步生成（结果经 SSE directions 事件推送）
       if (action === 'directions') {
         if (method === 'POST') {
+          const body = await readBody(request)
+          if (body.lang) setSessionLang(id, normLang(body.lang))
           const r = await generateDirections(id)
           if (!r.ok) {
             const status = r.error === 'directions_busy' ? 409 : r.error === 'session not found' ? 404 : 400
@@ -589,6 +627,55 @@ const server = Bun.serve({
           return json({ ok: true, directions: updated })
         }
         return errJson('method not allowed', 405)
+      }
+
+      // 课题探索闭环：异步执行（结果经 SSE explore 事件推送；反馈还会广播 state 快照重整证据墙）
+      if (action === 'explorations') {
+        if (method === 'GET') {
+          return json({ explorations: listExplorations(id), running: exploreJobOf(id) })
+        }
+        if (method === 'POST') {
+          const body = await readBody(request)
+          if (body.lang) setSessionLang(id, normLang(body.lang))
+          const nodeId = String(body.nodeId || '')
+          if (!nodeId) return errJson('缺少 nodeId', 400)
+          const act = String(body.action || 'plan')
+          let r: { ok: boolean; error?: string }
+          if (act === 'plan') r = await generateExplorePlan(id, nodeId)
+          else if (act === 'feedback') r = await submitExploreFeedback(id, nodeId, String(body.text || ''))
+          else if (act === 'regenerate') r = await regenerateExplorePlan(id, nodeId)
+          else return errJson('未知 action（合法值: plan/feedback/regenerate）', 400)
+          if (!r.ok) {
+            const status = r.error === 'explore_busy' ? 409 : r.error === 'session not found' ? 404 : 400
+            return errJson(r.error ?? 'failed', status)
+          }
+          return json({ ok: true, running: exploreJobOf(id) })
+        }
+        return errJson('method not allowed', 405)
+      }
+
+      // 重综合（Task 20）：证据墙变化后不重跑研究，仅重新生成综述；异步执行，结果经 SSE state/message 推送
+      if (action === 'resynthesize' && method === 'POST') {
+        const body = await readBody(request)
+        if (body.lang) setSessionLang(id, normLang(body.lang))
+        const existing = AgentRuntime.find(id)
+        if (existing?.running) return errJson('agent_busy', 409)
+        if (listNodes(id).length === 0) return errJson('no_evidence', 400)
+        void AgentRuntime.get(id).resynthesize()
+        return json({ ok: true })
+      }
+
+      // 补收官（Task 23 延迟收官）：最终综合曾因配额/服务受限丢失 → 手动重试；
+      // 不要求 pending_final 已设置（也允许用户主动重生成最终综述），异步执行，结果经 SSE 推送
+      if (action === 'finalize' && method === 'POST') {
+        const body = await readBody(request)
+        if (body.lang) setSessionLang(id, normLang(body.lang))
+        const existing = AgentRuntime.find(id)
+        if (existing?.running) return errJson('agent_busy', 409)
+        if (listNodes(id).length === 0) return errJson('no_evidence', 400)
+        insertActivity(id, { type: 'notice', summary: noticeFor(getSessionLang(id), 'finalizeManualStart') })
+        void AgentRuntime.get(id).finalizeNow().catch((e) => console.error('[manual-finalize]', id, e))
+        return json({ ok: true })
       }
 
       if (action === 'control' && method === 'POST') {
@@ -633,7 +720,7 @@ const server = Bun.serve({
         const msg = insertMessage(id, {
           role: 'user',
           kind: 'steer',
-          content: `【用户添加一手线索】${title}${refNote}: ${content}`,
+          content: `${noticeFor(getSessionLang(id), 'userNotePrefix')}${title}${refNote}: ${content}`,
         })
         broadcast(id, 'message', msg)
         broadcast(id, 'state', stateSnapshot(id))
@@ -895,8 +982,27 @@ const server = Bun.serve({
 console.log(`[agent-service] listening on port ${PORT} (v${VERSION})`)
 console.log(`[agent-service] db at ${process.cwd()}/data/serendip.db`)
 
-// 每分钟打印运行中会话与 SSE 连接概况（写入 dev.log 便于观察）
-setInterval(() => {
+// 每分钟打印运行中会话与 SSE 连接概况（写入 dev.log 便于观察）；顺带清理已无会话的死 runtime
+// 注：bun --hot 局部热重载可能让 index.ts 拿到旧模块图的 AgentRuntime（缺新方法）→ 防御性包裹
+// Task 31 P0 ②：interval 必须经 globalThis 注册并在重载时清掉上一图的 timer——
+// 顶层代码每次热重载都会重跑，裸 setInterval 会线性累积（实测长驻进程攒了 ~47 个心跳，
+// 各持旧模块图的 sweeper 同时补收官，酿成 429 重试风暴 + attempts 竞态冲破上限）
+const HB_KEY = '__serendip_heartbeat_timer__'
+const g = globalThis as unknown as Record<string, ReturnType<typeof setInterval> | undefined>
+if (g[HB_KEY]) clearInterval(g[HB_KEY])
+g[HB_KEY] = setInterval(() => {
+  try {
+    AgentRuntime.reapDead()
+  } catch {
+    /* 热重载后旧模块图无此方法，下次完整重启即恢复 */
+  }
+  // Task 23 延迟收官：扫描待补收官会话，到退避时间即自动重试（同样防热重载旧模块图）
+  try {
+    const fired = sweepPendingFinals()
+    if (fired instanceof Promise) void fired.catch(() => {})
+  } catch {
+    /* 同上 */
+  }
   const sessions = listSessionSummaries().filter((s) => s.status === 'running' || s.status === 'thinking' || s.status === 'awaiting_user')
   if (sessions.length) {
     console.log(`[heartbeat] active: ${sessions.map((s) => `${s.id.slice(0, 8)}(${s.phase}/${s.status})`).join(', ')}`)

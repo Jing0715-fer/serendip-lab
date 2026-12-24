@@ -28,6 +28,8 @@ import {
   EXTERNAL_TOOL_NAMES,
   GRAPH_TOOL_NAMES,
   OBS_INLINE_LIMIT,
+  normalizeLevel,
+  sanityCheckLevel,
 } from './snapshot'
 
 const NODE_KINDS = new Set<NodeKind>([
@@ -99,6 +101,8 @@ export function createGraphToolRunner(
       args?.confidence !== undefined && args?.confidence !== null && !Number.isNaN(Number(args.confidence))
         ? clamp(Number(args.confidence), 0, 1)
         : null
+    const rawLevel = kind === 'evidence' || kind === 'source' ? normalizeLevel(args?.level) : null
+    const level = rawLevel ? sanityCheckLevel(rawLevel, title, content) : null
 
     // P1：防幻觉引用核验（仅核验显式提供的 sourceRef / sourceUrl）
     const verify = verifySourceRef(sessionId, sourceRef, sourceUrl)
@@ -118,7 +122,7 @@ export function createGraphToolRunner(
 
     const existing = findNodeByTitle(sessionId, title)
     if (existing) {
-      updateNodeContent(sessionId, existing.id, content, confidence ?? existing.confidence, sourceRef, sourceUrl, detail)
+      updateNodeContent(sessionId, existing.id, content, confidence ?? existing.confidence, sourceRef, sourceUrl, detail, level)
       if (warning) {
         const mergedTags = Array.from(new Set([...(existing.tags || []), ...rawTags]))
         updateNode(sessionId, existing.id, { tags: mergedTags })
@@ -143,6 +147,7 @@ export function createGraphToolRunner(
       sourceRef,
       sourceUrl,
       confidence,
+      level,
       pinnedBy: 'agent',
       status: 'new',
     })
@@ -234,6 +239,9 @@ export function createGraphToolRunner(
     }
     if (Array.isArray(patch.tags)) {
       cleanPatch.tags = patch.tags.map((t: unknown) => String(t).trim()).filter(Boolean)
+    }
+    if (patch.level !== undefined && (node.kind === 'evidence' || node.kind === 'source')) {
+      cleanPatch.level = sanityCheckLevel(normalizeLevel(patch.level), node.title, cleanPatch.content ?? node.content)
     }
     updateNode(sessionId, node.id, cleanPatch)
     insertActivity(sessionId, { type: 'evidence', summary: `更新证据「${node.title}」` })

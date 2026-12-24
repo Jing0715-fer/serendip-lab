@@ -6,12 +6,16 @@ import {
   defaultMeta,
   EXPERIMENT_VERIFY_STATUSES,
   insertMessage,
+  touchSession,
   type AgentStatus,
   type BoardEdge,
   type BoardNode,
   type Budget,
   type ExperimentDesignRow,
   type ExperimentVerifyStatus,
+  type Exploration,
+  type ExplorationRow,
+  type PendingFinalState,
   type Plan,
   type ResearchDirections,
   type SessionFull,
@@ -20,15 +24,17 @@ import {
   type SessionRow,
   type SessionSummary,
   type Stats,
+  type TaskRecord,
 } from './connection'
 import { insertEdge, insertNode, listEdges, listNodes, replaceQuestions } from './board'
 
-export function createSession(title?: string): SessionRow {
+export function createSession(title?: string, lang?: 'zh' | 'en'): SessionRow {
   const id = uuid()
   const t = now()
+  const meta = { ...defaultMeta(), ...(lang === 'en' ? { lang: 'en' as const } : {}) }
   const row: SessionRow = {
-    id, title: title || '新调查', phase: 'interview', status: 'idle',
-    meta: JSON.stringify(defaultMeta()), plan: null, narrative: '',
+    id, title: title || (lang === 'en' ? 'New Project' : '新调查'), phase: 'interview', status: 'idle',
+    meta: JSON.stringify(meta), plan: null, narrative: '',
     budget: JSON.stringify(defaultBudget()), created_at: t, updated_at: t,
   }
   db.run(
@@ -44,7 +50,7 @@ export function getSessionRow(id: string): SessionRow | null {
 
 export function updateSessionFields(
   id: string,
-  fields: Partial<{ title: string; phase: string; status: string; meta: string; plan: string | null; narrative: string; budget: string; directions: string | null }>
+  fields: Partial<{ title: string; phase: string; status: string; meta: string; plan: string | null; narrative: string; budget: string; directions: string | null; pending_final: string | null }>
 ) {
   const keys = Object.keys(fields)
   if (!keys.length) return
@@ -170,6 +176,133 @@ export function savePlan(id: string, plan: Plan | null) {
   updateSessionFields(id, { plan: plan ? JSON.stringify(plan) : null })
 }
 
+// ---------- 任务历史（Task 30）：跨轮任务记录累积 ----------
+export function insertTaskRecord(sessionId: string, rec: Omit<TaskRecord, 'id' | 'sessionId' | 'closedAt'>) {
+  const t = now()
+  db.run(
+    `INSERT INTO task_records(session_id, task_id, round, goal, why, summary, pinned, searches, closed_at)
+     VALUES(?,?,?,?,?,?,?,?,?)
+     ON CONFLICT(session_id, round, task_id) DO UPDATE SET
+       summary=excluded.summary, pinned=excluded.pinned, searches=excluded.searches, closed_at=excluded.closed_at`,
+    [
+      sessionId,
+      String(rec.taskId).slice(0, 64),
+      Math.max(1, Math.round(Number(rec.round) || 1)),
+      String(rec.goal).slice(0, 300),
+      String(rec.why || '').slice(0, 300),
+      String(rec.summary || '').slice(0, 400),
+      Math.max(0, Math.round(Number(rec.pinned) || 0)),
+      Math.max(0, Math.round(Number(rec.searches) || 0)),
+      t,
+    ]
+  )
+}
+
+export function listTaskRecords(sessionId: string): TaskRecord[] {
+  const rows = db
+    .query('SELECT id, session_id, task_id, round, goal, why, summary, pinned, searches, closed_at FROM task_records WHERE session_id = ? ORDER BY round ASC, closed_at ASC')
+    .all(sessionId) as any[]
+  return rows.map((r) => ({
+    id: Number(r.id),
+    sessionId: String(r.session_id),
+    taskId: String(r.task_id),
+    round: Number(r.round),
+    goal: String(r.goal || ''),
+    why: String(r.why || ''),
+    summary: String(r.summary || ''),
+    pinned: Number(r.pinned || 0),
+    searches: Number(r.searches || 0),
+    closedAt: Number(r.closed_at || 0),
+  }))
+}
+
+// ---------- 延迟收官（Task 23） ----------
+export function getPendingFinal(id: string): PendingFinalState | null {
+  const r = getSessionRow(id)
+  if (!r || !r.pending_final) return null
+  try {
+    const v = JSON.parse(r.pending_final) as PendingFinalState
+    if (typeof v?.since !== 'number') return null
+    return {
+      since: v.since,
+      attempts: Math.max(0, Math.round(Number(v.attempts) || 0)),
+      lastAttemptAt: typeof v.lastAttemptAt === 'number' ? v.lastAttemptAt : undefined,
+      error: String(v.error || '').slice(0, 200),
+    }
+  } catch {
+    return null
+  }
+}
+
+export function savePendingFinal(id: string, state: PendingFinalState | null) {
+  updateSessionFields(id, { pending_final: state ? JSON.stringify(state) : null })
+}
+
+export function listPendingFinalSessions(): { id: string; pending_final: string | null }[] {
+  return db.query('SELECT id, pending_final FROM sessions WHERE pending_final IS NOT NULL').all() as {
+    id: string
+    pending_final: string | null
+  }[]
+}
+
+// ---------- explorations（课题探索闭环，Task 16） ----------
+function mapExploration(r: ExplorationRow): Exploration {
+  try {
+    const parsed = JSON.parse(r.data) as Omit<Exploration, 'nodeId' | 'topicTitle' | 'updatedAt'>
+    return {
+      nodeId: r.node_id,
+      topicTitle: r.topic_title,
+      generatedAt: parsed.generatedAt ?? r.created_at,
+      updatedAt: r.updated_at,
+      plan: parsed.plan,
+      rounds: Array.isArray(parsed.rounds) ? parsed.rounds : [],
+    }
+  } catch {
+    return {
+      nodeId: r.node_id,
+      topicTitle: r.topic_title,
+      generatedAt: r.created_at,
+      updatedAt: r.updated_at,
+      plan: { objective: '', hypothesis: '', keyQuestions: [], design: [], methods: [], metrics: [], expectedOutcome: '' },
+      rounds: [],
+    }
+  }
+}
+
+export function getExploration(sessionId: string, nodeId: string): Exploration | null {
+  const r = db
+    .query('SELECT * FROM explorations WHERE session_id=? AND node_id=?')
+    .get(sessionId, nodeId) as ExplorationRow | undefined
+  return r ? mapExploration(r) : null
+}
+
+export function listExplorations(sessionId: string): Exploration[] {
+  const rows = db.query('SELECT * FROM explorations WHERE session_id=? ORDER BY updated_at DESC').all(sessionId) as ExplorationRow[]
+  return rows.map(mapExploration)
+}
+
+export function saveExploration(sessionId: string, e: Exploration) {
+  const t = now()
+  const payload = JSON.stringify({ generatedAt: e.generatedAt, plan: e.plan, rounds: e.rounds })
+  const existing = db.query('SELECT node_id FROM explorations WHERE session_id=? AND node_id=?').get(sessionId, e.nodeId)
+  if (existing) {
+    db.run(
+      'UPDATE explorations SET topic_title=?, data=?, updated_at=? WHERE session_id=? AND node_id=?',
+      [e.topicTitle.slice(0, 80), payload, t, sessionId, e.nodeId]
+    )
+  } else {
+    db.run(
+      'INSERT INTO explorations(node_id,session_id,topic_title,data,created_at,updated_at) VALUES(?,?,?,?,?,?)',
+      [e.nodeId, sessionId, e.topicTitle.slice(0, 80), payload, t, t]
+    )
+  }
+  touchSession(sessionId)
+}
+
+export function deleteExploration(sessionId: string, nodeId: string) {
+  db.run('DELETE FROM explorations WHERE session_id=? AND node_id=?', [sessionId, nodeId])
+}
+
 // ---------- directions（深研方向，Task 12） ----------
 export function getDirections(id: string): ResearchDirections | null {
   const r = getSessionRow(id)
@@ -249,6 +382,7 @@ export function mapSessionFull(r: SessionRow): SessionFull & { narrative: string
     ready: !!meta.ready,
     budget: { maxSteps: budget.maxSteps, maxMinutes: budget.maxMinutes },
     narrative: r.narrative,
+    pendingFinal: getPendingFinal(r.id),
   }
 }
 
@@ -270,6 +404,7 @@ export function listSessionSummaries(): SessionSummary[] {
       updatedAt: r.updated_at,
       counts,
       hasNarrative: !!r.narrative,
+      hasPendingFinal: !!r.pending_final,
     }
   })
 }
@@ -283,6 +418,8 @@ export function deleteSession(id: string) {
   db.run('DELETE FROM tool_artifacts WHERE session_id=?', [id])
   db.run('DELETE FROM verified_sources WHERE session_id=?', [id])
   db.run('DELETE FROM tool_cache WHERE session_id=?', [id])
+  db.run('DELETE FROM explorations WHERE session_id=?', [id])
+  db.run('DELETE FROM task_records WHERE session_id=?', [id])
   db.run('DELETE FROM sessions WHERE id=?', [id])
 }
 

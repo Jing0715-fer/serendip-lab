@@ -47,12 +47,13 @@ type EnrichedRef = {
   citedBy: { id: string; title: string }[];
 };
 
-const KIND_ORDER: NodeKind[] = ['question', 'insight', 'hypothesis', 'evidence', 'source', 'gap'];
+const KIND_ORDER: NodeKind[] = ['question', 'insight', 'hypothesis', 'topic', 'evidence', 'source', 'gap'];
 
 const KIND_STYLE: Record<NodeKind, { bg: string; text: string; border: string; accent: string }> = {
   question: { bg: '#fef3c7', text: '#92400e', border: '#f59e0b', accent: '#d97706' },
   insight: { bg: '#ffedd5', text: '#9a3412', border: '#fb923c', accent: '#ea580c' },
   hypothesis: { bg: '#f3e8ff', text: '#6b21a8', border: '#c084fc', accent: '#9333ea' },
+  topic: { bg: '#fef9c3', text: '#854d0e', border: '#eab308', accent: '#a3450f' },
   evidence: { bg: '#dcfce7', text: '#166534', border: '#4ade80', accent: '#16a34a' },
   source: { bg: '#e0f2fe', text: '#075985', border: '#38bdf8', accent: '#0284c7' },
   gap: { bg: '#fee2e2', text: '#991b1b', border: '#f87171', accent: '#dc2626' },

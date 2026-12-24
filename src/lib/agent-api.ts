@@ -1,11 +1,13 @@
 // agent-api.ts — agent-service HTTP 客户端（全部走 Caddy 网关，相对路径 + XTransformPort）
 import type {
+  ActivityEvent,
   BoardEdge,
   BoardHealthReport,
   BoardNode,
   EdgeRelation,
   ExperimentDesignRow,
   ExperimentVerifyStatus,
+  Exploration,
   GlobalEntityCategory,
   GlobalEntityIndexResponse,
   LiteratureWatchResult,
@@ -73,7 +75,7 @@ export type CrossSessionNode = BoardNode & {
 export const agentApi = {
   listSessions: () => api<{ sessions: SessionSummary[] }>('/sessions'),
 
-  createSession: (opts?: { title?: string; demo?: boolean }) =>
+  createSession: (opts?: { title?: string; demo?: boolean; lang?: 'zh' | 'en' }) =>
     api<CreateSessionResult>('/sessions', { method: 'POST', json: opts ?? {} }),
 
   importSession: (snapshot: unknown) =>
@@ -81,18 +83,24 @@ export const agentApi = {
 
   getSession: (id: string) => api<SessionState>(`/sessions/${id}`),
 
+  // Task 29 P1-③：活动日志分页（向更早翻页）——初始会话载荷只携带尾部 240 条
+  listActivity: (id: string, before?: number, limit = 100) =>
+    api<{ events: ActivityEvent[]; hasMore: boolean; total: number }>(
+      `/sessions/${id}/activity?before=${before ?? ''}&limit=${limit}`
+    ),
+
   patchSession: (id: string, title: string) =>
     api<{ ok: boolean }>(`/sessions/${id}`, { method: 'PATCH', json: { title } }),
 
   deleteSession: (id: string) => api<{ ok: boolean }>(`/sessions/${id}`, { method: 'DELETE' }),
 
-  chat: (id: string, text: string) =>
+  chat: (id: string, text: string, lang?: 'zh' | 'en') =>
     api<{ ok: boolean; mode: 'interview' | 'steer' | 'queued' }>(`/sessions/${id}/chat`, {
       method: 'POST',
-      json: { text },
+      json: { text, lang },
     }),
 
-  research: (id: string, opts: { focus?: string; maxSteps?: number; maxMinutes?: number }) =>
+  research: (id: string, opts: { focus?: string; maxSteps?: number; maxMinutes?: number; lang?: 'zh' | 'en' }) =>
     api<{ ok: boolean }>(`/sessions/${id}/research`, { method: 'POST', json: opts }),
 
   control: (id: string, action: 'pause' | 'resume' | 'stop') =>
@@ -360,8 +368,8 @@ export const agentApi = {
 
   // ---------- 深研方向（Task 12） ----------
 
-  generateDirections: (id: string) =>
-    api<{ ok: boolean; running: boolean }>(`/sessions/${id}/directions`, { method: 'POST', json: {} }),
+  generateDirections: (id: string, lang?: 'zh' | 'en') =>
+    api<{ ok: boolean; running: boolean }>(`/sessions/${id}/directions`, { method: 'POST', json: { lang } }),
 
   getDirections: (id: string) =>
     api<{ directions: ResearchDirections | null; running: boolean }>(`/sessions/${id}/directions`),
@@ -381,6 +389,36 @@ export const agentApi = {
       method: 'PATCH',
       json: payload,
     }),
+
+  // ---------- 课题探索闭环（Task 16：方案生成 → 反馈推导循环） ----------
+
+  generateExplorePlan: (id: string, nodeId: string, lang?: 'zh' | 'en') =>
+    api<{ ok: boolean; running: string | null }>(`/sessions/${id}/explorations`, {
+      method: 'POST',
+      json: { nodeId, action: 'plan', lang },
+    }),
+
+  submitExploreFeedback: (id: string, nodeId: string, text: string, lang?: 'zh' | 'en') =>
+    api<{ ok: boolean; running: string | null }>(`/sessions/${id}/explorations`, {
+      method: 'POST',
+      json: { nodeId, action: 'feedback', text, lang },
+    }),
+
+  regenerateExplorePlan: (id: string, nodeId: string, lang?: 'zh' | 'en') =>
+    api<{ ok: boolean; running: string | null }>(`/sessions/${id}/explorations`, {
+      method: 'POST',
+      json: { nodeId, action: 'regenerate', lang },
+    }),
+
+  // ---------- 综述重梳理（Task 20） ----------
+
+  resynthesize: (id: string, lang?: 'zh' | 'en') =>
+    api<{ ok: boolean }>(`/sessions/${id}/resynthesize`, { method: 'POST', json: { lang } }),
+
+  // ---------- 补收官（Task 23 延迟收官） ----------
+
+  finalize: (id: string, lang?: 'zh' | 'en') =>
+    api<{ ok: boolean }>(`/sessions/${id}/finalize`, { method: 'POST', json: { lang } }),
 };
 
 export function sseUrl(sessionId: string): string {

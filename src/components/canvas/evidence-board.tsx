@@ -1,12 +1,13 @@
 'use client';
 
-// 侦探证据墙 · ReactFlow 完整封装（v3：严格防重叠 + 图钉系绳 + 悬停聚焦 + 交互图例）
+// 证据墙画布 · ReactFlow 完整封装（v3：严格防重叠 + 图钉系绳 + 悬停聚焦 + 交互图例 + 证据等级小地图）
 
 import '@xyflow/react/dist/style.css';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   ReactFlow,
+  ReactFlowProvider,
   applyNodeChanges,
   Controls,
   MiniMap,
@@ -14,21 +15,30 @@ import {
   useStore,
   type NodeChange,
 } from '@xyflow/react';
+import { toast } from 'sonner';
 import { ChevronDown, ChevronUp } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import {
   EDGE_RELATION_LABEL,
   NODE_KIND_LABEL,
-  type BoardEdge,
-  type BoardNode,
-  type EdgeRelation,
-  type NodeKind,
+  useI18n,
+  useT,
+} from '@/lib/i18n';
+import type {
+  BoardEdge,
+  BoardNode,
+  EdgeRelation,
+  EvidenceLevel,
+  NodeKind,
 } from '@/lib/types';
 
-import { KIND_COLOR, nodeTypes, type BoardNodeData, type EvidenceFlowNode } from './board-nodes';
+import { KIND_COLOR, EVIDENCE_LEVEL_COLOR, nodeTypes, type BoardNodeData, type EvidenceFlowNode } from './board-nodes';
 import { edgeTypes, STRING_STYLE, type EvidenceFlowEdge } from './string-edge';
-import { computeBoardLayout, hasOverlapOrCramped, resolveCollisions, type BoardLayoutMode } from './board-layout';
+import { computeBoardLayout, hasOverlapOrCramped, layoutBoard, resolveCollisions, type BoardLayoutMode } from './board-layout';
 import { BoardFocusContext, BoardFocusStore } from './board-focus-store';
+import { nodeMatchesSearch } from './node-search';
+
+export { nodeMatchesSearch } from './node-search';
 
 export type EvidenceBoardProps = {
   nodes: BoardNode[];
@@ -54,10 +64,34 @@ export type EvidenceBoardProps = {
   onTagClick?: (tag: string) => void;
   onNodeClick?: (node: BoardNode) => void;
   onPositionsChange?: (positions: { id: string; x: number; y: number }[]) => void;
+  /** 递增触发一次「一键整理」：全部卡片按语义分列重新排布（带动画） */
+  organizeSignal?: number;
+  /** 卡片搜索词（Task 17）：非空时未命中卡压暗去饱和、命中卡加琥珀光晕；命中判定与工具条计数共用 */
+  search?: string;
+  /** 隐藏的卡片类型集合（空/未传 = 全部显示）；连线随端点自动隐藏 */
+  hiddenKinds?: ReadonlySet<NodeKind>;
+  /** 隐藏的证据等级集合（Task 20）：仅作用于带等级的 evidence 卡，允许全部隐藏 */
+  hiddenLevels?: ReadonlySet<EvidenceLevel>;
   className?: string;
 };
 
-/* ---------------- 图例（左上角，可折叠 + 点击按类型聚焦） ---------------- */
+/* ---------------- 图例（左上角，水合安全可折叠 + 点击按类型/连线聚焦） ---------------- */
+
+function useViewportAtLeast(px: number): boolean {
+  const subscribe = useCallback(
+    (onChange: () => void) => {
+      const mq = window.matchMedia(`(min-width: ${px}px)`);
+      mq.addEventListener('change', onChange);
+      return () => mq.removeEventListener('change', onChange);
+    },
+    [px]
+  );
+  return useSyncExternalStore(
+    subscribe,
+    () => window.matchMedia(`(min-width: ${px}px)`).matches,
+    () => true
+  );
+}
 
 function BoardLegend({
   activeKind,
@@ -70,16 +104,18 @@ function BoardLegend({
   hiddenEdgeRelations?: Set<EdgeRelation>;
   onToggleEdgeRelation?: (relation: EdgeRelation) => void;
 }) {
-  const [open, setOpen] = useState(
-    () => typeof window === 'undefined' || window.innerWidth >= 1024
-  );
+  const wide = useViewportAtLeast(1024);
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const open = userOpen ?? wide;
   const hasHiddenRel = (hiddenEdgeRelations?.size ?? 0) > 0;
+  const t = useT();
+  const lang = useI18n((s) => s.lang);
 
   return (
-    <aside className="ev-legend" aria-label="证据墙图例">
-      <button type="button" className="ev-legend__toggle" onClick={() => setOpen((v) => !v)}>
+    <aside className="ev-legend" aria-label={t('canvas.legend')}>
+      <button type="button" className="ev-legend__toggle" onClick={() => setUserOpen(!open)}>
         <span className="ev-legend__pin" aria-hidden="true" />
-        <span className="ev-legend__title">图例</span>
+        <span className="ev-legend__title">{t('canvas.legend')}</span>
         {(activeKind || hasHiddenRel) && (
           <span className="ml-0.5 rounded bg-amber-700/15 px-1 py-0.5 text-[9px] tracking-normal text-amber-900">
             已筛选
@@ -93,6 +129,7 @@ function BoardLegend({
           <ul className="ev-legend__list">
             {(Object.keys(NODE_KIND_LABEL) as NodeKind[]).map((kind) => {
               const isSelected = activeKind === kind;
+              const label = NODE_KIND_LABEL[kind][lang];
               return (
                 <li key={kind}>
                   <button
@@ -102,10 +139,10 @@ function BoardLegend({
                       'flex w-full items-center gap-1.5 rounded px-1 py-0.5 text-left transition-colors hover:bg-amber-900/10',
                       isSelected && 'bg-amber-800/15 font-semibold text-amber-950'
                     )}
-                    title={`点击仅高亮「${NODE_KIND_LABEL[kind]}」`}
+                    title={`点击仅高亮「${label}」`}
                   >
                     <span className="ev-swatch" style={{ background: KIND_COLOR[kind] }} />
-                    <span>{NODE_KIND_LABEL[kind]}</span>
+                    <span>{label}</span>
                   </button>
                 </li>
               );
@@ -116,6 +153,7 @@ function BoardLegend({
             {(Object.keys(EDGE_RELATION_LABEL) as EdgeRelation[]).map((rel) => {
               const s = STRING_STYLE[rel];
               const hidden = hiddenEdgeRelations?.has(rel) ?? false;
+              const label = EDGE_RELATION_LABEL[rel][lang];
               return (
                 <li key={rel}>
                   <button
@@ -125,7 +163,7 @@ function BoardLegend({
                       'flex w-full items-center gap-1.5 rounded px-1 py-0.5 text-left transition-colors hover:bg-amber-900/10',
                       hidden && 'opacity-40 line-through'
                     )}
-                    title={hidden ? `点击恢复显示「${EDGE_RELATION_LABEL[rel]}」连线` : `点击隐藏「${EDGE_RELATION_LABEL[rel]}」连线`}
+                    title={hidden ? `点击恢复显示「${label}」连线` : `点击隐藏「${label}」连线`}
                   >
                     <svg width="20" height="6" viewBox="0 0 20 6" aria-hidden="true">
                       <line
@@ -139,7 +177,7 @@ function BoardLegend({
                         strokeLinecap="round"
                       />
                     </svg>
-                    <span>{EDGE_RELATION_LABEL[rel]}</span>
+                    <span>{label}</span>
                   </button>
                 </li>
               );
@@ -259,7 +297,15 @@ function BoardSelectionSync({ store }: { store: BoardFocusStore }) {
 
 /* ---------------- 主组件 ---------------- */
 
-export function EvidenceBoard({
+export function EvidenceBoard(props: EvidenceBoardProps) {
+  return (
+    <ReactFlowProvider>
+      <EvidenceBoardInner {...props} />
+    </ReactFlowProvider>
+  );
+}
+
+function EvidenceBoardInner({
   nodes,
   edges,
   liveIds,
@@ -283,8 +329,13 @@ export function EvidenceBoard({
   onTagClick,
   onNodeClick,
   onPositionsChange,
+  organizeSignal,
+  search,
+  hiddenKinds,
+  hiddenLevels,
   className,
 }: EvidenceBoardProps) {
+  const t = useT();
   const focusStore = useMemo(() => new BoardFocusStore(), []);
   useEffect(() => () => focusStore.dispose(), [focusStore]);
   const [shiftHeld, setShiftHeld] = useState(false);
@@ -421,13 +472,33 @@ export function EvidenceBoard({
     return new Set(nodes.filter((n) => n.kind === activeKind).map((n) => n.id));
   }, [nodes, activeKind, highlightIds]);
 
+  // 搜索（Task 17）：命中卡 is-hit 高亮，未命中 is-dimmed 压暗（不隐藏，保留空间布局）
+  const q = (search ?? '').trim();
+  const matchOf = useCallback((n: BoardNode) => nodeMatchesSearch(n, q), [q]);
+
+  // 类型 / 等级筛选：被隐藏类型的卡片 hidden；带隐藏等级的 evidence 卡 hidden；连线端点任一隐藏则连线隐藏
+  const hiddenIdSet = useMemo(() => {
+    const s = new Set<string>();
+    if (hiddenKinds && hiddenKinds.size > 0) {
+      for (const n of nodes) if (hiddenKinds.has(n.kind)) s.add(n.id);
+    }
+    if (hiddenLevels && hiddenLevels.size > 0) {
+      for (const n of nodes) {
+        if (n.kind === 'evidence' && n.level && hiddenLevels.has(n.level)) s.add(n.id);
+      }
+    }
+    return s;
+  }, [nodes, hiddenKinds, hiddenLevels]);
+
   const rfNodes = useMemo<EvidenceFlowNode[]>(
     () =>
       nodes.map((n) => {
-        const filterDimmed = matchedIds ? !matchedIds.has(n.id) : false;
+        const searchHit = q ? matchOf(n) : false;
+        const filterDimmed = (matchedIds ? !matchedIds.has(n.id) : false) || (q ? !searchHit : false);
         return {
           id: n.id,
           type: n.kind,
+          hidden: hiddenIdSet.has(n.id),
           position:
             needsAutoRepair || !n.position
               ? (layout[n.id] ?? { x: 0, y: 0 })
@@ -436,6 +507,7 @@ export function EvidenceBoard({
             ...n,
             live: liveSet.has(n.id),
             dimmed: filterDimmed,
+            hit: searchHit,
             selectMode,
             multiSelected: selectMode && (selectedIds?.has(n.id) ?? false),
             activeTagSet,
@@ -443,19 +515,25 @@ export function EvidenceBoard({
           },
         };
       }),
-    [nodes, layout, needsAutoRepair, liveSet, matchedIds, selectMode, selectedIds, activeTagSet, onTagClick]
+    [nodes, layout, needsAutoRepair, liveSet, matchedIds, hiddenIdSet, q, matchOf, selectMode, selectedIds, activeTagSet, onTagClick]
   );
 
   const rfEdges = useMemo<EvidenceFlowEdge[]>(() => {
     const visibleEdges = hiddenEdgeRelations?.size
       ? edges.filter((e) => !hiddenEdgeRelations.has(e.relation))
       : edges;
-    // 同源多边做轻微弧度错峰，防止红绳完全重叠成一条
     const outCount = new Map<string, number>();
     const outSeen = new Map<string, number>();
     for (const e of visibleEdges) {
       outCount.set(e.source, (outCount.get(e.source) ?? 0) + 1);
     }
+
+    const nodeById = new Map(nodes.map((n) => [n.id, n] as const));
+    const hitOf = (id: string): boolean => {
+      if (!q) return true;
+      const n = nodeById.get(id);
+      return n ? matchOf(n) : false;
+    };
 
     return visibleEdges.map((e) => {
       const idx = outSeen.get(e.source) ?? 0;
@@ -463,15 +541,16 @@ export function EvidenceBoard({
       const total = outCount.get(e.source) ?? 1;
       const spreadOffset = total <= 1 ? 0 : (idx / (total - 1)) * 2 - 1;
 
-      const dimmed = matchedIds
-        ? !matchedIds.has(e.source) && !matchedIds.has(e.target)
-        : false;
+      const bothHit = hitOf(e.source) && hitOf(e.target);
+      const dimmed =
+        (matchedIds ? !matchedIds.has(e.source) && !matchedIds.has(e.target) : false) || !bothHit;
 
       return {
         id: e.id,
         source: e.source,
         target: e.target,
         type: 'string',
+        hidden: hiddenIdSet.has(e.source) || hiddenIdSet.has(e.target),
         data: {
           relation: e.relation,
           label: e.label,
@@ -482,13 +561,27 @@ export function EvidenceBoard({
         },
       };
     });
-  }, [edges, hiddenEdgeRelations, matchedIds, showAllLabels, focusEdgesOnly]);
+  }, [edges, nodes, hiddenEdgeRelations, matchedIds, hiddenIdSet, q, matchOf, showAllLabels, focusEdgesOnly]);
 
   const [flowNodes, setFlowNodes] = useState<EvidenceFlowNode[]>(rfNodes);
   const flowNodesRef = useRef<EvidenceFlowNode[]>(flowNodes);
   flowNodesRef.current = flowNodes;
+
+  const rafRef = useRef(0);
+  const organizingRef = useRef(false);
+  const fitTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  useEffect(
+    () => () => {
+      cancelAnimationFrame(rafRef.current);
+      if (fitTimerRef.current) clearTimeout(fitTimerRef.current);
+    },
+    []
+  );
+
   useEffect(() => {
     setFlowNodes((prev) => {
+      if (organizingRef.current) return prev;
       if (prev.length === 0) return rfNodes;
       const prevMap = new Map(prev.map((n) => [n.id, n]));
       let changed = prev.length !== rfNodes.length;
@@ -502,11 +595,13 @@ export function EvidenceBoard({
         const nd = next.data;
         const same =
           old.type === next.type &&
+          old.hidden === next.hidden &&
           old.position.x === next.position.x &&
           old.position.y === next.position.y &&
           od.createdAt === nd.createdAt &&
           od.title === nd.title &&
           od.content === nd.content &&
+          od.level === nd.level &&
           od.starred === nd.starred &&
           od.status === nd.status &&
           od.confidence === nd.confidence &&
@@ -515,6 +610,7 @@ export function EvidenceBoard({
           od.tags === nd.tags &&
           od.live === nd.live &&
           od.dimmed === nd.dimmed &&
+          od.hit === nd.hit &&
           od.selectMode === nd.selectMode &&
           od.multiSelected === nd.multiSelected &&
           od.activeTagSet === nd.activeTagSet &&
@@ -524,10 +620,10 @@ export function EvidenceBoard({
           return old;
         }
         changed = true;
-        // 保留 ReactFlow 内部的 measured / selected 状态，避免整屏 ResizeObserver 重新测量
         return {
           ...old,
           type: next.type,
+          hidden: next.hidden,
           position: next.position,
           data: next.data,
         };
@@ -608,6 +704,62 @@ export function EvidenceBoard({
     [onPositionsChange]
   );
 
+  const { fitView } = useReactFlow();
+
+  const runOrganize = useCallback(() => {
+    if (nodes.length === 0) return;
+    // 打断上一场动画，从当前位置接着整
+    cancelAnimationFrame(rafRef.current);
+    organizingRef.current = true;
+    const target = layoutBoard(nodes, edges);
+    const snapshot = new Map(flowNodes.map((n) => [n.id, n.position]));
+
+    const DURATION = 620;
+    const t0 = performance.now();
+    const easeOutCubic = (p: number) => 1 - Math.pow(1 - p, 3);
+
+    const step = (ts: number) => {
+      const p = Math.min(1, (ts - t0) / DURATION);
+      const e = easeOutCubic(p);
+      setFlowNodes((prev) =>
+        prev.map((n) => {
+          const to = target[n.id];
+          const from = snapshot.get(n.id) ?? n.position;
+          if (!to) return n;
+          return {
+            ...n,
+            position: { x: from.x + (to.x - from.x) * e, y: from.y + (to.y - from.y) * e },
+          };
+        })
+      );
+      if (p < 1) {
+        rafRef.current = requestAnimationFrame(step);
+        return;
+      }
+      // 完成：烘焙最终位置（乐观更新 + 落库）并拉回全景
+      rafRef.current = 0;
+      organizingRef.current = false;
+      onPositionsChange?.(
+        nodes.map((n) => {
+          const to = target[n.id] ?? n.position ?? { x: 0, y: 0 };
+          return { id: n.id, x: to.x, y: to.y };
+        })
+      );
+      fitTimerRef.current = setTimeout(() => void fitView({ padding: 0.18, duration: 650, maxZoom: 1 }), 80);
+      toast.success(t('canvas.organized'));
+    };
+    rafRef.current = requestAnimationFrame(step);
+  }, [nodes, edges, flowNodes, onPositionsChange, fitView, t]);
+
+  // 触发器走 ref，避免 organizeSignal 每次递增都重建回调依赖
+  const runOrganizeRef = useRef(runOrganize);
+  useEffect(() => {
+    runOrganizeRef.current = runOrganize;
+  });
+  useEffect(() => {
+    if (organizeSignal != null && organizeSignal > 0) runOrganizeRef.current();
+  }, [organizeSignal]);
+
   return (
     <BoardFocusContext.Provider value={focusStore}>
       <div className={cn('corkboard-frame', className)}>
@@ -643,9 +795,11 @@ export function EvidenceBoard({
           {nodes.length < 60 && (
             <MiniMap
               className="ev-minimap"
-              nodeColor={(n) =>
-                KIND_COLOR[(n.data as BoardNodeData | undefined)?.kind ?? 'question']
-              }
+              nodeColor={(n) => {
+                const d = n.data as BoardNodeData | undefined;
+                if (d?.kind === 'evidence' && d.level) return EVIDENCE_LEVEL_COLOR[d.level];
+                return KIND_COLOR[d?.kind ?? 'question'];
+              }}
               nodeStrokeColor="rgba(90,62,28,.45)"
               maskColor="rgba(70,48,22,.2)"
               maskStrokeColor="rgba(70,48,22,.5)"
@@ -689,7 +843,7 @@ export function EvidenceBoard({
         {/* 装饰：右下角落款橡皮章（非交互） */}
         <div className="ev-case-stamp" aria-hidden="true">
           <span className="ev-case-stamp__line1">SERENDIP LAB</span>
-          <span className="ev-case-stamp__line2">灵感侦探 · 证据档案</span>
+          <span className="ev-case-stamp__line2">{t('canvas.stamp')}</span>
         </div>
       </div>
     </div>

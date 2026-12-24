@@ -1,9 +1,11 @@
-// runtime.ts — AgentRuntime 状态机（生命周期控制 + 双路径调查循环；快照/工具/四张面孔已拆至 src/runtime/*）
+// runtime.ts — AgentRuntime 状态机（生命周期控制 + 双路径调查循环 + 延迟收官 sweeper）
 import { broadcast } from './emitter'
 import {
   getBudget, saveBudget, getMeta, saveMeta, getPlan, savePlan,
-  listMessages, insertMessage, insertActivity, updateSessionFields, getSessionRow,
+  listMessages, listNodes, insertMessage, insertActivity, updateSessionFields, getSessionRow,
+  getPendingFinal, savePendingFinal, listPendingFinalSessions, insertTaskRecord,
   type SessionPhase, type AgentStatus, type Plan, type PlanTask, type ChatMessage,
+  type PendingFinalState,
 } from './db'
 import {
   llmMessages, supportsNativeToolCalling, isToolCallingUnsupportedError,
@@ -13,12 +15,16 @@ import {
   INVESTIGATOR_STATIC_SYSTEM_PROMPT,
   buildInvestigatorTaskPrompt, buildInvestigatorWrapUpPrompt,
 } from './prompts'
+import { getSessionLang, noticeFor } from './lang'
 import { getAllToolDefs } from './tools'
 import { now, oneLine, clamp, sleep } from './util'
 import {
   MAX_RESEARCH_STEPS_PER_TASK,
   MAX_TOTAL_TURNS_PER_TASK,
   NON_BUDGET_TOOLS,
+  normalizeLevel,
+  resolveNodeByTitle,
+  sanityCheckLevel,
   stateSnapshot,
   wallSummary,
   type CriticOut,
@@ -41,7 +47,51 @@ import {
   type FaceContext,
 } from './runtime/faces'
 
-export { stateSnapshot }
+export { stateSnapshot, normalizeLevel, sanityCheckLevel, resolveNodeByTitle }
+
+// ---------- 延迟收官 sweeper（Task 23 / Task 31 P0 防重试风暴） ----------
+const FINAL_RETRY_DELAYS = [2 * 60_000, 5 * 60_000, 10 * 60_000, 15 * 60_000, 30 * 60_000] as const
+const FINAL_MAX_ATTEMPTS = 12
+const FINALIZE_BUSY = Symbol.for('serendip.finalizeBusy')
+
+function finalRetryDelayMs(attempts: number): number {
+  return FINAL_RETRY_DELAYS[Math.min(Math.max(attempts, 0), FINAL_RETRY_DELAYS.length - 1)]
+}
+
+function claimPendingFinalAttempt(sessionId: string): PendingFinalState | null {
+  const pf = getPendingFinal(sessionId)
+  if (!pf) return null
+  if (pf.attempts >= FINAL_MAX_ATTEMPTS) return null
+  const lastAt = pf.lastAttemptAt ?? pf.since
+  if (now() < lastAt + finalRetryDelayMs(pf.attempts)) return null
+  const claimed: PendingFinalState = {
+    since: pf.since,
+    attempts: pf.attempts + 1,
+    lastAttemptAt: now(),
+    error: pf.error,
+  }
+  savePendingFinal(sessionId, claimed)
+  return claimed
+}
+
+export async function sweepPendingFinals(): Promise<number> {
+  let fired = 0
+  for (const row of listPendingFinalSessions()) {
+    try {
+      const rt = AgentRuntime.find(row.id)
+      if (rt?.running) continue
+      const claimed = claimPendingFinalAttempt(row.id)
+      if (!claimed) continue
+      insertActivity(row.id, { type: 'notice', summary: noticeFor(getSessionLang(row.id), 'finalizeAutoStart') })
+      console.log(`[sweeper] auto-finalizing ${row.id.slice(0, 8)} (attempts=${claimed.attempts})`)
+      void AgentRuntime.get(row.id).finalizeNow(claimed).catch((e) => console.error('[sweep-finalize]', row.id, e))
+      fired++
+    } catch (e) {
+      console.error('[sweep-pending]', row.id, e)
+    }
+  }
+  return fired
+}
 
 export class AgentRuntime {
   readonly sessionId: string
@@ -54,6 +104,7 @@ export class AgentRuntime {
   private forceTextReact = false
   private criticRan = false
   private lastCritique: CriticOut | null = null
+  private lastSynthError: string | null = null
   private readonly graphTools: GraphToolRunner
   steeringQueue: string[] = []
 
@@ -76,6 +127,20 @@ export class AgentRuntime {
 
   static find(sessionId: string): AgentRuntime | undefined {
     return AgentRuntime.runtimes.get(sessionId)
+  }
+
+  static dispose(sessionId: string) {
+    const rt = AgentRuntime.runtimes.get(sessionId)
+    if (rt) {
+      rt.stop()
+      AgentRuntime.runtimes.delete(sessionId)
+    }
+  }
+
+  static reapDead() {
+    for (const [id, rt] of AgentRuntime.runtimes) {
+      if (!rt.running && !getSessionRow(id)) AgentRuntime.runtimes.delete(id)
+    }
   }
 
   static isActive(sessionId: string): boolean {
@@ -177,6 +242,10 @@ export class AgentRuntime {
   }
 
   // ---------- 控制 ----------
+  isPaused(): boolean {
+    return this.paused
+  }
+
   pause() {
     if (!this.running) return
     this.paused = true
@@ -222,7 +291,7 @@ export class AgentRuntime {
   }
 
   // ---------- 主入口：POST /research ----------
-  async start(focus: string | undefined, maxSteps = 40, maxMinutes = 15) {
+  async start(focus: string | undefined, maxSteps = 48, maxMinutes = 20) {
     if (this.running) return
     this.running = true
     this.stopFlag = false
@@ -230,6 +299,7 @@ export class AgentRuntime {
     this.forceTextReact = false
     this.criticRan = false
     this.lastCritique = null
+    this.lastSynthError = null
 
     const b = getBudget(this.sessionId)
     saveBudget(this.sessionId, {
@@ -270,7 +340,20 @@ export class AgentRuntime {
       synth = await this.callSynthesizer(true)
     } catch (e) {
       console.error('[final-synthesize]', e)
+      this.lastSynthError = e instanceof Error ? e.message : String(e)
     }
+    if (!synth) {
+      const pf: PendingFinalState = {
+        since: now(),
+        attempts: 0,
+        error: (this.lastSynthError || 'synthesis failed').slice(0, 200),
+      }
+      savePendingFinal(this.sessionId, pf)
+      insertActivity(this.sessionId, { type: 'notice', summary: noticeFor(getSessionLang(this.sessionId), 'finalizePending') })
+    } else if (getPendingFinal(this.sessionId)) {
+      savePendingFinal(this.sessionId, null)
+    }
+
     this.setPhase('done', 'done')
     const summary = synth?.message_to_user || '本轮调查结束。'
     insertMessage(this.sessionId, {
@@ -283,6 +366,86 @@ export class AgentRuntime {
     broadcast(this.sessionId, 'done', { reason, summary })
     this.emitState()
     this.running = false
+  }
+
+  // ---------- 重综合（Task 20） ----------
+  async resynthesize(): Promise<{ ok: boolean; error?: string }> {
+    if (this.running) return { ok: false, error: 'agent_busy' }
+    if (listNodes(this.sessionId).length === 0) return { ok: false, error: 'no_evidence' }
+    this.running = true
+    try {
+      insertActivity(this.sessionId, { type: 'notice', summary: noticeFor(getSessionLang(this.sessionId), 'resynthesizeStart') })
+      await this.callSynthesizer(true)
+      if (getPendingFinal(this.sessionId)) savePendingFinal(this.sessionId, null)
+      this.setPhase('done', 'done')
+      this.emitState()
+      return { ok: true }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      insertActivity(this.sessionId, { type: 'notice', summary: `重综合失败: ${msg}`, ok: false })
+      this.setPhase(null, 'error')
+      return { ok: false, error: msg }
+    } finally {
+      this.running = false
+    }
+  }
+
+  // ---------- 补收官（Task 23 / Task 31 P0 防跨图竞态） ----------
+  async finalizeNow(claimed?: PendingFinalState): Promise<{ ok: boolean; error?: string }> {
+    if (this.running) return { ok: false, error: 'agent_busy' }
+    const g = globalThis as unknown as Record<symbol, string | null>
+    if (g[FINALIZE_BUSY]) return { ok: false, error: 'agent_busy' }
+    if (listNodes(this.sessionId).length === 0) {
+      savePendingFinal(this.sessionId, null)
+      return { ok: false, error: 'no_evidence' }
+    }
+    this.running = true
+    g[FINALIZE_BUSY] = this.sessionId
+    const lang = getSessionLang(this.sessionId)
+    const recordFailure = (): void => {
+      const cur = getPendingFinal(this.sessionId) ?? { since: now(), attempts: 0, error: '' }
+      const attempts = claimed ? cur.attempts : cur.attempts + 1
+      const nextDelayMin = Math.round(finalRetryDelayMs(attempts) / 60_000)
+      savePendingFinal(this.sessionId, {
+        since: cur.since,
+        attempts,
+        lastAttemptAt: now(),
+        error: (this.lastSynthError || 'synthesis failed').slice(0, 200),
+      })
+      this.setPhase('done', 'done')
+      insertActivity(this.sessionId, {
+        type: 'notice',
+        ok: false,
+        summary: attempts >= FINAL_MAX_ATTEMPTS
+          ? noticeFor(lang, 'finalizeGiveup', { n: attempts })
+          : noticeFor(lang, 'finalizeRetry', { n: attempts, err: (this.lastSynthError || '').slice(0, 60), min: nextDelayMin }),
+      })
+      this.emitState()
+    }
+    try {
+      let synth: SynthOut | null = null
+      try {
+        synth = await this.callSynthesizer(true)
+      } catch (e) {
+        this.lastSynthError = e instanceof Error ? e.message : String(e)
+        console.error('[finalize-synthesize]', e)
+      }
+      if (!synth) {
+        recordFailure()
+        return { ok: false, error: this.lastSynthError || 'synthesis failed' }
+      }
+      savePendingFinal(this.sessionId, null)
+      this.setPhase('done', 'done')
+      insertActivity(this.sessionId, { type: 'notice', summary: noticeFor(lang, 'finalizeDone') })
+      const noticeMsg = listMessages(this.sessionId).filter((m) => m.kind === 'notice').pop()
+      if (noticeMsg) this.emitMessage(noticeMsg)
+      broadcast(this.sessionId, 'done', { reason: 'finalized', summary: noticeFor(lang, 'finalizeDone') })
+      this.emitState()
+      return { ok: true }
+    } finally {
+      this.running = false
+      g[FINALIZE_BUSY] = null
+    }
   }
 
   private async mainLoop(focus: string | undefined): Promise<string> {
@@ -342,6 +505,7 @@ export class AgentRuntime {
 
   private async investigateNativeTools(task: PlanTask): Promise<number> {
     const row = getSessionRow(this.sessionId)
+    const nodesBefore = listNodes(this.sessionId).length
     const messages: LlmMessage[] = [
       { role: 'system', content: INVESTIGATOR_STATIC_SYSTEM_PROMPT },
       {
@@ -443,7 +607,7 @@ export class AgentRuntime {
         if (didWrapUp) {
           task.done = true
           task.summary = (res.content || '').slice(0, 400)
-          this.persistTask(task)
+          this.persistTask(task, Math.max(0, listNodes(this.sessionId).length - nodesBefore), researchSteps)
           this.persistStep()
           insertActivity(this.sessionId, { type: 'notice', summary: `任务收尾完成: ${oneLine(task.goal, 80)} — ${oneLine(task.summary || '', 150)}` })
           return researchSteps
@@ -496,7 +660,7 @@ export class AgentRuntime {
         if (tc.name === 'finish_task') {
           task.done = true
           task.summary = String(tc.arguments?.summary || '').slice(0, 400)
-          this.persistTask(task)
+          this.persistTask(task, Math.max(0, listNodes(this.sessionId).length - nodesBefore), researchSteps)
           resultMap.set(tc.id, JSON.stringify({ ok: true, finished: true }))
           insertActivity(this.sessionId, { type: 'notice', summary: `任务完成: ${oneLine(task.goal, 80)} — ${oneLine(task.summary || '', 150)}` })
           finishedByTool = true
@@ -531,7 +695,7 @@ export class AgentRuntime {
 
     if (!task.done) {
       task.done = true
-      this.persistTask(task)
+      this.persistTask(task, Math.max(0, listNodes(this.sessionId).length - nodesBefore), researchSteps)
       this.persistStep()
     }
     return researchSteps
@@ -539,6 +703,7 @@ export class AgentRuntime {
 
   private async investigateTextReact(task: PlanTask, initialResearchSteps: number): Promise<number> {
     const scratchpad: ScratchEntry[] = []
+    const nodesBefore = listNodes(this.sessionId).length
     let researchSteps = initialResearchSteps
     let parseFails = 0
     let llmFails = 0
@@ -625,7 +790,7 @@ export class AgentRuntime {
       if (toolName === 'finish_task') {
         task.done = true
         task.summary = String(args.summary || '').slice(0, 400)
-        this.persistTask(task)
+        this.persistTask(task, Math.max(0, listNodes(this.sessionId).length - nodesBefore), researchSteps)
         this.persistStep()
         insertActivity(this.sessionId, { type: 'notice', summary: `任务完成: ${oneLine(task.goal, 80)} — ${oneLine(task.summary || '', 150)}` })
         return researchSteps
@@ -671,21 +836,34 @@ export class AgentRuntime {
 
     if (!task.done) {
       task.done = true
-      this.persistTask(task)
+      this.persistTask(task, Math.max(0, listNodes(this.sessionId).length - nodesBefore), researchSteps)
       this.persistStep()
     }
     return researchSteps
   }
 
-  private persistTask(task: PlanTask) {
+  private persistTask(task: PlanTask, pinned = 0, searches = 0) {
     const p = getPlan(this.sessionId)
-    if (!p) return
-    const t = p.tasks.find((x) => x.id === task.id) ?? p.tasks.find((x) => x.goal === task.goal)
-    if (t) {
-      t.done = task.done
-      t.summary = task.summary
+    if (p) {
+      const t = p.tasks.find((x) => x.id === task.id) ?? p.tasks.find((x) => x.goal === task.goal)
+      if (t) {
+        t.done = task.done
+        t.summary = task.summary
+      }
+      savePlan(this.sessionId, p)
     }
-    savePlan(this.sessionId, p)
+    if (task.done) {
+      const b = getBudget(this.sessionId)
+      insertTaskRecord(this.sessionId, {
+        taskId: task.id,
+        round: b.round || 1,
+        goal: task.goal,
+        why: task.why,
+        summary: task.summary || '',
+        pinned,
+        searches,
+      })
+    }
   }
 
   // ---------- ask_user：挂起等待（不耗预算） ----------

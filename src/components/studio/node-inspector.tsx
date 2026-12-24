@@ -1,12 +1,13 @@
 'use client';
 
-// node-inspector.tsx — 证据卡片详情抽屉：整合编辑器、深挖/质疑指令、同源提示、引文、3D 结构卡与关系网
+// node-inspector.tsx — 证据卡片详情抽屉：整合编辑器、深挖/质疑指令、课题探索闭环、同源提示、引文、3D 结构卡与关系网
 import { useEffect, useMemo, useState } from 'react';
 import {
   BookOpenText,
   CopyCheck,
   ExternalLink,
   FileDown,
+  FlaskConical,
   GitFork,
   GitMerge,
   Loader2,
@@ -26,7 +27,7 @@ import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { cn } from '@/lib/utils';
 import { useStudio, selectInspectorNode, isAgentWorking, fmtTime } from '@/store/studio';
-import { NODE_KIND_LABEL } from '@/lib/types';
+import { EVIDENCE_LEVEL_LABEL, NODE_KIND_LABEL, fmt, useI18n, useT } from '@/lib/i18n';
 import { resolveCitationUrl, citationLabel, extractInlineCitations } from '@/lib/citation';
 import { findSiblingDuplicates } from '@/lib/dedup';
 import {
@@ -58,6 +59,10 @@ export function NodeInspector() {
   const deleteNode = useStudio((s) => s.deleteNode);
   const createEdge = useStudio((s) => s.createEdge);
   const deleteEdge = useStudio((s) => s.deleteEdge);
+  const openExplore = useStudio((s) => s.openExplore);
+  const exploration = useStudio((s) => (node ? s.explorations[node.id] ?? null : null));
+  const t = useT();
+  const lang = useI18n((s) => s.lang);
 
   const [actionMode, setActionMode] = useState<NodeActionMode | null>(null);
   const [mergingLabel, setMergingLabel] = useState<string | null>(null);
@@ -97,9 +102,9 @@ export function NodeInspector() {
         <SheetHeader className="space-y-2 border-b border-stone-300/70 px-4 py-3 dark:border-stone-800">
           <div className="flex items-center gap-1.5 pr-8">
             <Badge variant="outline" className="border-amber-800/40 bg-amber-100 text-[11px] text-amber-900">
-              {NODE_KIND_LABEL[node.kind]}
+              {NODE_KIND_LABEL[node.kind][lang]}
             </Badge>
-            <span className="text-[10.5px] text-stone-400">钉上于 {fmtTime(node.createdAt)}</span>
+            <span className="text-[10.5px] text-stone-400">{fmt(t('ins.pinnedAt'), { time: fmtTime(node.createdAt) })}</span>
             <div className="ml-auto flex items-center gap-0.5">
               <Button
                 size="icon"
@@ -118,7 +123,7 @@ export function NodeInspector() {
                 variant="ghost"
                 className="h-7 w-7"
                 onClick={() => void toggleStar(node.id, !node.starred)}
-                title={node.starred ? '取消星标' : '星标这条线索'}
+                title={node.starred ? t('ins.unstar') : t('ins.star')}
               >
                 <Star size={14.5} className={cn(node.starred ? 'fill-amber-500 text-amber-500' : 'text-stone-400')} />
               </Button>
@@ -307,7 +312,7 @@ export function NodeInspector() {
                         onClick={() => openInspector(sib.id)}
                         className="max-w-full truncate rounded-md border border-amber-400/60 bg-white/85 px-2 py-0.5 text-left text-[11px] text-stone-700 transition-colors hover:border-amber-600 hover:bg-amber-100/70 dark:border-amber-700/50 dark:bg-stone-900/70 dark:text-stone-200"
                       >
-                        [{NODE_KIND_LABEL[sib.kind]}] {sib.title}
+                        [{NODE_KIND_LABEL[sib.kind][lang]}] {sib.title}
                       </button>
                     ))}
                   </div>
@@ -327,20 +332,41 @@ export function NodeInspector() {
             />
           ) : (
             <div className="whitespace-pre-wrap rounded-xl border border-stone-300/70 bg-[#fdfaf1] p-3 leading-relaxed text-stone-700 dark:border-stone-700 dark:bg-stone-800/70 dark:text-stone-200">
-              {node.content ? <LinkedText text={node.content} /> : '（无详细内容）'}
+              {node.content ? <LinkedText text={node.content} /> : t('ins.noContent')}
             </div>
           )}
 
+          {/* 深度解读（agent 生成的深度解读） */}
           {node.detail && node.detail.trim() && (
             <div className="rounded-xl border border-amber-700/25 bg-[#fbf5e4] p-3 dark:border-amber-600/25 dark:bg-amber-950/25">
               <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-amber-800 dark:text-amber-300">
                 <BookOpenText size={12} aria-hidden="true" />
-                侦探解读
+                {t('ins.detail')}
               </div>
               <p className="whitespace-pre-wrap text-[12.5px] leading-relaxed text-stone-700 dark:text-stone-200">
                 <LinkedText text={node.detail} />
               </p>
             </div>
+          )}
+
+          {/* 深研课题卡：探索闭环入口（Task 16） */}
+          {node.kind === 'topic' && (
+            <button
+              onClick={() => openExplore(node.id)}
+              className="flex w-full items-center gap-2 rounded-xl border border-[#a3450f]/30 bg-gradient-to-b from-[#fdf3d7] to-[#f7e5b5] px-3 py-2.5 text-left shadow-sm transition-all hover:shadow-md dark:border-amber-600/30 dark:from-amber-950/40 dark:to-amber-900/25"
+            >
+              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gradient-to-b from-[#a3450f] to-[#8a380c] text-amber-50">
+                <FlaskConical size={14} />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block text-[12.5px] font-semibold text-amber-900 dark:text-amber-200">
+                  {exploration ? fmt(t('explore.badge'), { n: String(exploration.rounds.length + 1) }) : t('topic.explore')}
+                </span>
+                <span className="block truncate text-[11px] leading-relaxed text-amber-800/70 dark:text-amber-300/70">
+                  {t('topic.exploreOpen')}
+                </span>
+              </span>
+            </button>
           )}
 
           <StructureMetaCard node={node} />
@@ -361,7 +387,7 @@ export function NodeInspector() {
                     isUnverifiedRef ? 'text-amber-800 dark:text-amber-300' : 'text-emerald-800 dark:text-emerald-400'
                   )}
                 >
-                  {node.sourceRef || citationUrl ? '文献引用' : '文内证据直达'}
+                  {node.sourceRef || citationUrl ? t('ins.citation') : '文内证据直达'}
                 </span>
                 {isUnverifiedRef ? (
                   <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/60 bg-amber-100/80 px-2 py-0.5 text-[10px] font-medium text-amber-900 dark:border-amber-700 dark:bg-amber-900/50 dark:text-amber-200">
@@ -382,7 +408,7 @@ export function NodeInspector() {
                   target="_blank"
                   rel="noopener noreferrer"
                   className="group/cite flex items-center gap-1.5 rounded-lg border border-emerald-700/30 bg-white/85 px-2.5 py-1.5 font-mono text-[11.5px] text-emerald-900 transition-colors hover:border-emerald-600 hover:bg-white dark:border-emerald-700/40 dark:bg-stone-900/60 dark:text-emerald-300 dark:hover:bg-stone-900"
-                  title={`打开原文：${citationUrl}`}
+                  title={fmt(t('ins.openSource'), { url: citationUrl })}
                 >
                   <span className="truncate">{node.sourceRef ? citationLabel(node.sourceRef) : citationUrl}</span>
                   <ExternalLink size={11} className="ml-auto shrink-0 opacity-60 transition-opacity group-hover/cite:opacity-100" aria-hidden="true" />
@@ -421,7 +447,13 @@ export function NodeInspector() {
             </div>
           )}
 
-          <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-stone-500 dark:text-stone-400">
+          {/* 元信息：等级徽章（Task 20，暗色底样式由 .dark .insp-meta 域接管） + 原文链接 + 置信度 + 状态 */}
+          <div className="insp-meta flex flex-wrap items-center gap-2 text-[11.5px] text-stone-500 dark:text-stone-400">
+            {node.level && (
+              <span className={`ev-level ev-level--${node.level}`} title={EVIDENCE_LEVEL_LABEL[node.level][lang]}>
+                {EVIDENCE_LEVEL_LABEL[node.level][lang]}
+              </span>
+            )}
             {node.sourceUrl && citationUrl && (
               <a
                 href={citationUrl}
@@ -429,12 +461,12 @@ export function NodeInspector() {
                 rel="noopener noreferrer"
                 className="flex items-center gap-1 rounded-full border border-stone-300 px-2 py-0.5 text-[11px] text-emerald-800 underline-offset-2 hover:underline dark:border-stone-600 dark:text-emerald-400"
               >
-                原文链接 <ExternalLink size={10} />
+                {t('ins.sourceLink')} <ExternalLink size={10} />
               </a>
             )}
             {node.confidence != null && (
               <span className="flex items-center gap-1.5">
-                置信度
+                {t('ins.confidence')}
                 <span className="relative h-1.5 w-20 overflow-hidden rounded-full bg-stone-200 dark:bg-stone-700">
                   <span
                     className={cn(
@@ -457,7 +489,7 @@ export function NodeInspector() {
                   node.status === 'contradicted' && 'border-red-400/60 text-red-700 dark:text-red-400'
                 )}
               >
-                {node.status === 'strong' ? '证据扎实' : node.status === 'weak' ? '证据偏弱' : '存在矛盾'}
+                {node.status === 'strong' ? t('ins.statusStrong') : node.status === 'weak' ? t('ins.statusWeak') : t('ins.statusContradicted')}
               </Badge>
             )}
           </div>
@@ -484,7 +516,7 @@ export function NodeInspector() {
 
           {node.pinnedBy === 'user' && (
             <div className="flex items-center gap-1.5 text-[11px] text-stone-400">
-              <X size={10} /> 该线索由你手动钉上，Agent 会将其纳入调查上下文
+              <X size={10} /> {t('ins.userNote')}
             </div>
           )}
         </div>

@@ -46,6 +46,8 @@ export type LlmOpts = {
   /** 仅用于 JSON 输出面孔（Planner / Interviewer / Synthesizer / Directions） */
   jsonMode?: boolean
   onUsage?: (usage: LlmUsage) => void
+  /** Task 27 时间感知退避总上限（ms） */
+  maxTotalWaitMs?: number
 }
 
 export type LlmToolCall = {
@@ -80,6 +82,7 @@ export type LlmMessagesOpts = {
   jsonMode?: boolean
   maxTokens?: number
   onUsage?: (usage: LlmUsage) => void
+  maxTotalWaitMs?: number
 }
 
 /** 面孔 → thinking 开关（设置驱动，缺省兜底） */
@@ -290,6 +293,21 @@ async function llmMessagesAnthropic(
   }
 }
 
+/** 单次调用硬超时包装（Promise.race）：防挂死驱动循环 */
+async function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  let tid: ReturnType<typeof setTimeout> | undefined
+  const timer = new Promise<never>((_, reject) => {
+    tid = setTimeout(() => reject(new Error(`${label}（${Math.round(ms / 1000)}s）`)), ms)
+  })
+  try {
+    return (await Promise.race([p, timer])) as T
+  } finally {
+    if (tid) clearTimeout(tid)
+  }
+}
+
+type ChatCompletionLike = { choices: { message?: { content?: string } }[] }
+
 /** ---------- 通道 B：OpenAI 兼容 /chat/completions（多轮 + 并行 Tool Calling + JSON Mode） ---------- */
 async function llmMessagesOpenAI(
   profile: ProviderProfile,
@@ -443,11 +461,15 @@ async function llmMessagesOnce(messages: LlmMessage[], opts?: LlmMessagesOpts): 
       if (m.role === 'tool') return { role: 'user', content: `[TOOL:${m.name}] ${m.content}` }
       return { role: m.role, content: m.content }
     })
-    const completion = await z.chat.completions.create({
-      messages: mapped,
-      thinking: { type: thinkingFor(opts?.face) ? 'enabled' : 'disabled' },
-      ...(s.temperature != null ? { temperature: s.temperature } : {}),
-    })
+    const completion = (await withTimeout(
+      z.chat.completions.create({
+        messages: mapped,
+        thinking: { type: thinkingFor(opts?.face) ? 'enabled' : 'disabled' },
+        ...(s.temperature != null ? { temperature: s.temperature } : {}),
+      }),
+      150_000,
+      'LLM 请求超时'
+    )) as ChatCompletionLike
     return {
       content: completion.choices[0]?.message?.content ?? '',
       toolCalls: [],
@@ -471,15 +493,27 @@ async function llmMessagesOnce(messages: LlmMessage[], opts?: LlmMessagesOpts): 
   return llmMessagesOpenAI(profile, apiKey, base, model, s.temperature, messages, opts)
 }
 
-/** 带重试的多轮 LLM 调用（支持原生 Tool Calling；429 限流长退避） */
+/** 带重试的多轮 LLM 调用（支持原生 Tool Calling；429 限流长指数退避 + 时间感知上限） */
 export async function llmMessages(messages: LlmMessage[], opts?: LlmMessagesOpts): Promise<LlmTurnResult> {
-  const delays = [0, 1000, 3000]
+  const MAX_TRIES = 5
+  const NORMAL_DELAYS = [1000, 3000, 5000, 8000]
+  const RATE_DELAYS = [8000, 25000, 60000, 120000]
+  let rateLimited = false
+  let delayIdx = 0
+  let waitedMs = 0
   let lastErr: unknown = null
-  let attempt = 0
-  for (const d of delays) {
-    if (d > 0) {
-      const is429 = lastErr instanceof Error && /429|too many requests/i.test(lastErr.message)
-      await sleep(is429 ? (attempt === 1 ? 5000 : 15000) : d)
+  for (let attempt = 0; attempt < MAX_TRIES; attempt++) {
+    if (attempt > 0) {
+      const table = rateLimited ? RATE_DELAYS : NORMAL_DELAYS
+      let d = table[Math.min(delayIdx, table.length - 1)]
+      delayIdx++
+      if (opts?.maxTotalWaitMs != null) {
+        const allowance = opts.maxTotalWaitMs - waitedMs
+        if (allowance <= 2_000) break
+        d = Math.min(d, allowance)
+      }
+      waitedMs += d
+      await sleep(d)
     }
     try {
       const out = await llmMessagesOnce(messages, opts)
@@ -492,8 +526,13 @@ export async function llmMessages(messages: LlmMessage[], opts?: LlmMessagesOpts
       lastErr = e
       // 若端点明确不支持 tools 参数，直接抛给上层做协议降级，不浪费重试
       if (opts?.tools?.length && isToolCallingUnsupportedError(e)) throw e
+      if (e instanceof Error && /\b429\b|too many requests|rate.?limit/i.test(e.message)) {
+        if (!rateLimited) {
+          rateLimited = true
+          delayIdx = 0
+        }
+      }
     }
-    attempt++
   }
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr))
 }
@@ -505,7 +544,7 @@ export async function llm(systemPrompt: string, userPrompt: string, opts?: LlmOp
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt },
     ],
-    { face: opts?.face, jsonMode: opts?.jsonMode, onUsage: opts?.onUsage }
+    { face: opts?.face, jsonMode: opts?.jsonMode, onUsage: opts?.onUsage, maxTotalWaitMs: opts?.maxTotalWaitMs }
   )
   return res.content
 }
@@ -518,13 +557,13 @@ export async function llmJson<T = any>(
   userPrompt: string,
   onLlmCall?: () => void,
   opts?: LlmOpts
-): Promise<{ ok: true; value: T } | { ok: false; error: string }> {
+): Promise<{ ok: true; value: T } | { ok: false; kind: 'llm' | 'parse'; error: string }> {
   const jsonOpts: LlmOpts = { ...opts, jsonMode: opts?.jsonMode ?? true }
   let raw = ''
   try {
     raw = await llm(systemPrompt, userPrompt, jsonOpts)
   } catch (e) {
-    return { ok: false, error: `LLM 调用失败: ${e instanceof Error ? e.message : String(e)}` }
+    return { ok: false, kind: 'llm', error: `LLM 调用失败: ${e instanceof Error ? e.message : String(e)}` }
   }
   onLlmCall?.()
 
@@ -544,10 +583,41 @@ export async function llmJson<T = any>(
       if (parsed) return { ok: true, value: parsed }
       raw = raw2
     } catch (e) {
-      return { ok: false, error: `LLM 重试调用失败: ${e instanceof Error ? e.message : String(e)}` }
+      return { ok: false, kind: 'llm', error: `LLM 重试调用失败: ${e instanceof Error ? e.message : String(e)}` }
     }
   }
-  return { ok: false, error: '输出仍无法解析为 JSON' }
+  return { ok: false, kind: 'parse', error: '输出仍无法解析为 JSON' }
+}
+
+/**
+ * 外层耐心重试（Task 20：directions / explore 独立 LLM 链路共用）。
+ * 背景：llm() 内部退避（429 共 8/25/60/120s ≈3.5 分钟耐心）在限流持续超过
+ * 3.5 分钟时仍会耗尽——研究主循环有 investigate 级递增等待自愈，但这些
+ * 单发链路（深研方向 / 探索方案 / 反馈推导）此前无外层重试，一次 429 风暴
+ * 即静默失败。此包装在 llmJson 之上再加 2 轮：429 类失败等 60s/90s，
+ * 其他失败等 12s/20s；parse 类失败不重试（llmJson 内已有 Reflexion 2 轮）。
+ */
+export async function llmJsonSteady<T = any>(
+  systemPrompt: string,
+  userPrompt: string,
+  opts: {
+    face?: AgentFace
+    /** 每次进入外层等待前回调（写活动日志提示用户） */
+    onRetry?: (attempt: number, waitMs: number, error: string) => void
+  } = {}
+): Promise<{ ok: true; value: T } | { ok: false; kind: 'llm' | 'parse'; error: string }> {
+  const llmOpts: LlmOpts | undefined = opts.face ? { face: opts.face } : undefined
+  let out = await llmJson<T>(systemPrompt, userPrompt, undefined, llmOpts)
+  if (out.ok) return out
+  for (let i = 1; i <= 2; i++) {
+    const isRate = /\b429\b|too many requests|rate.?limit/i.test(out.error)
+    const wait = isRate ? (i === 1 ? 60_000 : 90_000) : i === 1 ? 12_000 : 20_000
+    opts.onRetry?.(i, wait, out.error)
+    await sleep(wait)
+    out = await llmJson<T>(systemPrompt, userPrompt, undefined, llmOpts)
+    if (out.ok) return out
+  }
+  return out
 }
 
 /** 连接测试：一次极小调用，返回延迟与模型名（设置面板"测试连接"用） */

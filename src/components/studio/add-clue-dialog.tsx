@@ -11,9 +11,10 @@ import { Textarea } from '@/components/ui/textarea';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { cn } from '@/lib/utils';
 import { useStudio } from '@/store/studio';
-import { EDGE_RELATION_LABEL, NODE_KIND_LABEL, type EdgeRelation, type NodeKind } from '@/lib/types';
+import { NODE_KIND_LABEL, useI18n, useT } from '@/lib/i18n';
+import { EDGE_RELATION_LABEL, type EdgeRelation, type NodeKind } from '@/lib/types';
 
-const KINDS: NodeKind[] = ['evidence', 'insight', 'question', 'hypothesis', 'source', 'gap'];
+const KINDS: NodeKind[] = ['evidence', 'insight', 'question', 'hypothesis', 'source', 'gap', 'topic'];
 const RELATIONS: EdgeRelation[] = ['supports', 'contradicts', 'derives', 'answers', 'relates'];
 
 type ParsedPdfInfo = {
@@ -43,6 +44,8 @@ export function AddClueDialog() {
   const [dragOver, setDragOver] = useState(false);
   const [pdfInfo, setPdfInfo] = useState<ParsedPdfInfo | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const t = useT();
+  const lang = useI18n((s) => s.lang);
 
   function reset() {
     setKind('evidence');
@@ -103,7 +106,7 @@ export function AddClueDialog() {
 
   async function submit() {
     if (!title.trim()) {
-      toast.error('给这条线索一个标题吧');
+      toast.error(t('note.needTitle'));
       return;
     }
     setBusy(true);
@@ -120,10 +123,10 @@ export function AddClueDialog() {
         linkToNodeId: linkToNodeId || undefined,
         linkRelation: linkToNodeId ? linkRelation : undefined,
       });
-      toast.success('线索已钉上证据墙，Agent 将在检查点纳入');
+      toast.success(t('note.added'));
       reset();
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : '添加失败');
+      toast.error(e instanceof Error ? e.message : t('note.failed'));
     } finally {
       setBusy(false);
     }
@@ -135,7 +138,7 @@ export function AddClueDialog() {
         <DialogHeader>
           <DialogTitle className="font-display flex items-center gap-2 text-[15px] text-stone-800 dark:text-stone-100">
             <Pin size={15} className="rotate-45 text-[#b91c1c]" />
-            添加一手线索 / 导入本地 PDF
+            {t('note.title')}
           </DialogTitle>
         </DialogHeader>
 
@@ -217,8 +220,8 @@ export function AddClueDialog() {
         </div>
 
         <div className="space-y-2.5">
-          <div className="grid grid-cols-[96px_1fr] items-center gap-3">
-            <span className="text-[12.5px] text-stone-600 dark:text-stone-300">类型</span>
+          <div className="grid grid-cols-[100px_1fr] items-center gap-3">
+            <span className="text-[12.5px] text-stone-600 dark:text-stone-300">{t('note.kind')}</span>
             <Select value={kind} onValueChange={(v) => setKind(v as NodeKind)}>
               <SelectTrigger className="h-9 border-stone-300 bg-white/70 text-[13px] dark:border-stone-700 dark:bg-stone-800/70">
                 <SelectValue />
@@ -226,32 +229,32 @@ export function AddClueDialog() {
               <SelectContent className="border-stone-300 bg-[#fdfaf1] dark:border-stone-700 dark:bg-stone-900">
                 {KINDS.map((k) => (
                   <SelectItem key={k} value={k} className="text-[13px]">
-                    {NODE_KIND_LABEL[k]}
+                    {NODE_KIND_LABEL[k][lang]}
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
           </div>
-          <div className="grid grid-cols-[96px_1fr] items-center gap-3">
-            <span className="text-[12.5px] text-stone-600 dark:text-stone-300">标题 *</span>
+          <div className="grid grid-cols-[100px_1fr] items-center gap-3">
+            <span className="text-[12.5px] text-stone-600 dark:text-stone-300">{t('note.titleLabel')}</span>
             <Input
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder="如：实验室测到的异常数据点"
+              placeholder={t('note.phTitle')}
               className="h-9 border-stone-300 bg-white/70 text-[13px] dark:border-stone-700 dark:bg-stone-800/70"
             />
           </div>
-          <div className="grid grid-cols-[96px_1fr] items-start gap-3">
-            <span className="mt-2 text-[12.5px] text-stone-600 dark:text-stone-300">详情</span>
+          <div className="grid grid-cols-[100px_1fr] items-start gap-3">
+            <span className="mt-2 text-[12.5px] text-stone-600 dark:text-stone-300">{t('note.details')}</span>
             <Textarea
               value={content}
               onChange={(e) => setContent(e.target.value)}
-              placeholder="具体的事实、数据或背景——越具体，Agent 用得越好"
+              placeholder={t('note.phDetails')}
               rows={4}
               className="studio-scroll min-h-[76px] border-stone-300 bg-white/70 text-[13px] dark:border-stone-700 dark:bg-stone-800/70"
             />
           </div>
-          <div className="grid grid-cols-[96px_1fr] items-center gap-3">
+          <div className="grid grid-cols-[100px_1fr] items-center gap-3">
             <span className="text-[12.5px] text-stone-600 dark:text-stone-300">文献标识</span>
             <Input
               value={sourceRef}
@@ -260,21 +263,21 @@ export function AddClueDialog() {
               className="h-9 border-stone-300 bg-white/70 font-mono text-[12px] dark:border-stone-700 dark:bg-stone-800/70"
             />
           </div>
-          <div className="grid grid-cols-[96px_1fr] items-center gap-3">
-            <span className="text-[12.5px] text-stone-600 dark:text-stone-300">来源链接</span>
+          <div className="grid grid-cols-[100px_1fr] items-center gap-3">
+            <span className="text-[12.5px] text-stone-600 dark:text-stone-300">{t('note.source')}</span>
             <Input
               value={sourceUrl}
               onChange={(e) => setSourceUrl(e.target.value)}
-              placeholder="https://…（可选）"
+              placeholder={t('note.phUrl')}
               className="h-9 border-stone-300 bg-white/70 text-[13px] dark:border-stone-700 dark:bg-stone-800/70"
             />
           </div>
-          <div className="grid grid-cols-[96px_1fr] items-center gap-3">
-            <span className="text-[12.5px] text-stone-600 dark:text-stone-300">标签</span>
+          <div className="grid grid-cols-[100px_1fr] items-center gap-3">
+            <span className="text-[12.5px] text-stone-600 dark:text-stone-300">{t('note.tags')}</span>
             <Input
               value={tags}
               onChange={(e) => setTags(e.target.value)}
-              placeholder="逗号分隔，如：PDF原文, 预印本（可选）"
+              placeholder={t('note.phTags')}
               className="h-9 border-stone-300 bg-white/70 text-[13px] dark:border-stone-700 dark:bg-stone-800/70"
             />
           </div>
@@ -301,7 +304,7 @@ export function AddClueDialog() {
                   <option value="">不建立连线（可选）</option>
                   {nodes.map((n) => (
                     <option key={n.id} value={n.id}>
-                      [{NODE_KIND_LABEL[n.kind]}] {n.title}
+                      [{NODE_KIND_LABEL[n.kind][lang]}] {n.title}
                     </option>
                   ))}
                 </select>
@@ -311,7 +314,7 @@ export function AddClueDialog() {
         </div>
         <DialogFooter className="gap-2">
           <Button variant="outline" onClick={() => setOpen(false)} className="border-stone-300 text-[13px]">
-            取消
+            {t('note.cancel')}
           </Button>
           <Button
             onClick={() => void submit()}
@@ -319,7 +322,7 @@ export function AddClueDialog() {
             className="bg-gradient-to-b from-[#a3450f] to-[#8a380c] text-[13px] text-amber-50 hover:from-[#8f3c0c]"
           >
             {busy ? <Loader2 size={14} className="animate-spin" /> : <Pin size={13} className="rotate-45" />}
-            钉上证据墙
+            {t('note.submit')}
           </Button>
         </DialogFooter>
       </DialogContent>

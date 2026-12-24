@@ -60,3 +60,6 @@ download/
 .task-shots/
 .zscripts/
 /db/
+.task-tmp/
+.tb-screens/
+screenshots

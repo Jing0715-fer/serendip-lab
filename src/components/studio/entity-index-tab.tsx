@@ -88,6 +88,7 @@ const KIND_BADGE: Record<NodeKind, string> = {
   evidence: 'bg-teal-100/90 text-teal-950 border-teal-300/80 dark:bg-teal-950/50 dark:text-teal-200 dark:border-teal-800/70',
   source: 'bg-blue-100/90 text-blue-950 border-blue-300/80 dark:bg-blue-950/50 dark:text-blue-200 dark:border-blue-800/70',
   gap: 'bg-rose-100/90 text-rose-950 border-rose-300/80 dark:bg-rose-950/50 dark:text-rose-200 dark:border-rose-800/70',
+  topic: 'bg-amber-100/90 text-amber-950 border-amber-400/80 dark:bg-amber-950/50 dark:text-amber-200 dark:border-amber-700/70',
 };
 
 function getStructure3DTarget(entity: GlobalEntityEntry): Structure3DTarget | null {

@@ -13,9 +13,13 @@ export type AgentStatus =
   | 'idle' | 'thinking' | 'running' | 'paused'
   | 'awaiting_user' | 'done' | 'error' | 'interrupted'
 
-export type NodeKind = 'question' | 'hypothesis' | 'evidence' | 'insight' | 'source' | 'gap'
+export type NodeKind = 'question' | 'hypothesis' | 'evidence' | 'insight' | 'source' | 'gap' | 'topic'
 
 export type EdgeRelation = 'supports' | 'contradicts' | 'relates' | 'derives' | 'answers'
+
+// 证据等级（Task 20）：user=用户一手实验数据 / rct=临床RCT / cohort=队列与临床观察 /
+// animal=动物因果实验 / invitro=体外与细胞系统 / computational=计算与相关性推断
+export type EvidenceLevel = 'user' | 'rct' | 'cohort' | 'animal' | 'invitro' | 'computational'
 
 export type BoardNode = {
   id: string
@@ -27,6 +31,7 @@ export type BoardNode = {
   sourceUrl: string | null
   sourceRef: string | null
   confidence: number | null
+  level?: EvidenceLevel | null
   starred: boolean
   pinnedBy: 'agent' | 'user'
   status: 'new' | 'strong' | 'weak' | 'contradicted'
@@ -101,6 +106,62 @@ export type ResearchDirections = {
   directions: ResearchDirection[]
 }
 
+// ---------- 课题探索闭环（Task 16：单课题探索方案 + 反馈推导循环） ----------
+export type ExploreStep = { step: string; detail: string; duration?: string }
+
+export type TopicPlan = {
+  objective: string
+  hypothesis: string
+  keyQuestions: string[]
+  design: ExploreStep[]
+  methods: string[]
+  metrics: string[]
+  expectedOutcome: string
+  risks?: string
+}
+
+export type ExploreVerdict = 'supports' | 'contradicts' | 'mixed' | 'inconclusive' | 'refined'
+
+export type FeedbackRound = {
+  n: number
+  feedback: string
+  analysis: string
+  verdict: ExploreVerdict
+  logicUpdates: string[]
+  nextSteps: string[]
+  planPatch: Partial<TopicPlan> | null
+  createdAt: number
+}
+
+export type Exploration = {
+  nodeId: string
+  topicTitle: string
+  generatedAt: number
+  updatedAt: number
+  plan: TopicPlan
+  rounds: FeedbackRound[]
+}
+
+export type TaskRecord = {
+  id: number
+  sessionId: string
+  taskId: string
+  round: number
+  goal: string
+  why: string
+  summary: string
+  pinned: number
+  searches: number
+  closedAt: number
+}
+
+export type PendingFinalState = {
+  since: number
+  attempts: number
+  lastAttemptAt?: number
+  error: string
+}
+
 export type PlanTask = {
   id: string
   goal: string
@@ -130,6 +191,7 @@ export type SessionMeta = {
   }
   pendingQuestion?: string | null
   title_suggestion?: string
+  lang?: 'zh' | 'en'
 }
 
 export type Budget = {
@@ -170,6 +232,7 @@ export type SessionSummary = {
   updatedAt: number
   counts: { messages: number; nodes: number; edges: number; questions: number }
   hasNarrative: boolean
+  hasPendingFinal: boolean
 }
 
 export type SessionFull = {
@@ -181,10 +244,18 @@ export type SessionFull = {
   updatedAt: number
   ready: boolean
   budget: { maxSteps: number; maxMinutes: number }
+  pendingFinal: PendingFinalState | null
 }
 
-export const NODE_KINDS: NodeKind[] = ['question', 'hypothesis', 'evidence', 'insight', 'source', 'gap']
+export const NODE_KINDS: NodeKind[] = ['question', 'hypothesis', 'evidence', 'insight', 'source', 'gap', 'topic']
 export const EDGE_RELATIONS: EdgeRelation[] = ['supports', 'contradicts', 'relates', 'derives', 'answers']
+export const EVIDENCE_LEVELS: EvidenceLevel[] = ['user', 'rct', 'cohort', 'animal', 'invitro', 'computational']
+export const NODE_STATUSES: BoardNode['status'][] = ['new', 'strong', 'weak', 'contradicted']
+
+export function normalizeNodeStatus(v: unknown): BoardNode['status'] | null {
+  const s = String(v ?? '').trim()
+  return (NODE_STATUSES as string[]).includes(s) ? (s as BoardNode['status']) : null
+}
 
 // ---------- 数据库初始化 ----------
 const DATA_DIR = join(process.cwd(), 'data')
@@ -263,6 +334,20 @@ CREATE TABLE IF NOT EXISTS tool_cache(
   PRIMARY KEY (session_id, cache_key)
 );
 CREATE INDEX IF NOT EXISTS idx_tcache_session ON tool_cache(session_id);
+CREATE TABLE IF NOT EXISTS explorations(
+  node_id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+  topic_title TEXT NOT NULL, data TEXT NOT NULL,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_explore_session ON explorations(session_id);
+CREATE TABLE IF NOT EXISTS task_records(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
+  task_id TEXT NOT NULL, round INTEGER NOT NULL DEFAULT 1,
+  goal TEXT NOT NULL, why TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '', pinned INTEGER NOT NULL DEFAULT 0,
+  searches INTEGER NOT NULL DEFAULT 0, closed_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_taskrec_unique ON task_records(session_id, round, task_id);
 `)
 
 // 轻量迁移：老库补 nodes.detail 列（卡片详细说明，Task 11）
@@ -287,9 +372,38 @@ try {
   console.error('[db] migrate sessions.directions failed:', e)
 }
 
-// 启动时：未完成的会话标记 interrupted（phase 保留）
+// 轻量迁移：老库补 nodes.level 列（证据等级，Task 20）
+try {
+  const cols = db.query('PRAGMA table_info(nodes)').all() as { name: string }[]
+  if (!cols.some((c) => c.name === 'level')) {
+    db.exec('ALTER TABLE nodes ADD COLUMN level TEXT')
+    console.log('[db] migrated: nodes.level added')
+  }
+} catch (e) {
+  console.error('[db] migrate nodes.level failed:', e)
+}
+
+// 轻量迁移：老库补 sessions.pending_final 列（延迟收官，Task 23）
+try {
+  const cols = db.query('PRAGMA table_info(sessions)').all() as { name: string }[]
+  if (!cols.some((c) => c.name === 'pending_final')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN pending_final TEXT')
+    console.log('[db] migrated: sessions.pending_final added')
+  }
+} catch (e) {
+  console.error('[db] migrate sessions.pending_final failed:', e)
+}
+
+// 语义清理（幂等）：证据等级只属于 evidence/source 卡
+try {
+  db.exec(`UPDATE nodes SET level=NULL WHERE kind NOT IN ('evidence','source')`)
+} catch (e) {
+  console.error('[db] level semantic cleanup failed:', e)
+}
+
+// 启动时：未完成的会话标记 interrupted；awaiting_user 一并复位为 interview
 db.exec(
-  `UPDATE sessions SET status='interrupted', updated_at=${now()} WHERE status IN ('running','thinking','paused','awaiting_user')`
+  `UPDATE sessions SET status='interrupted', phase=CASE WHEN phase='awaiting_user' THEN 'interview' ELSE phase END, updated_at=${now()} WHERE status IN ('running','thinking','paused','awaiting_user')`
 )
 
 // ---------- 行映射（供 db/* 内部模块复用） ----------
@@ -297,6 +411,7 @@ export type SessionRow = {
   id: string; title: string; phase: string; status: string
   meta: string; plan: string | null; narrative: string; budget: string
   directions?: string | null
+  pending_final?: string | null
   created_at: number; updated_at: number
 }
 export type MessageRow = {
@@ -308,7 +423,7 @@ export type NodeRow = {
   tags: string; source_url: string | null; source_ref: string | null
   confidence: number | null; starred: number; pinned_by: string; status: string
   x: number | null; y: number | null; created_at: number; updated_at: number
-  detail: string | null
+  detail: string | null; level?: string | null
 }
 export type EdgeRow = {
   id: string; session_id: string; source: string; target: string
@@ -322,6 +437,10 @@ export type ActivityRow = {
   id: number; session_id: string; type: string; tool: string | null
   summary: string; ok: number | null; duration_ms: number | null
   step: number | null; created_at: number
+}
+export type ExplorationRow = {
+  node_id: string; session_id: string; topic_title: string
+  data: string; created_at: number; updated_at: number
 }
 
 export function mapMessage(r: MessageRow): ChatMessage {
@@ -346,6 +465,7 @@ export function mapNode(r: NodeRow): BoardNode {
     sourceUrl: r.source_url,
     sourceRef: r.source_ref,
     confidence: r.confidence,
+    level: EVIDENCE_LEVELS.includes(r.level as EvidenceLevel) ? (r.level as EvidenceLevel) : null,
     starred: !!r.starred,
     pinnedBy: r.pinned_by as 'agent' | 'user',
     status: r.status as BoardNode['status'],
@@ -434,9 +554,30 @@ export function insertActivity(
   )
 }
 
-export function listActivity(sessionId: string, limit = 120): ActivityEvent[] {
+export function listActivity(sessionId: string, limit = 240): ActivityEvent[] {
   const rows = db
     .query('SELECT * FROM activity WHERE session_id=? ORDER BY id DESC LIMIT ?')
     .all(sessionId, limit) as ActivityRow[]
   return rows.reverse().map(mapActivity)
+}
+
+export function listActivityPage(
+  sessionId: string,
+  before: number | null,
+  limit = 100
+): { events: ActivityEvent[]; hasMore: boolean; total: number } {
+  const total = (db.query('SELECT COUNT(*) AS c FROM activity WHERE session_id=?').get(sessionId) as { c: number }).c
+  const rows = before
+    ? (db
+        .query('SELECT * FROM activity WHERE session_id=? AND id<? ORDER BY id DESC LIMIT ?')
+        .all(sessionId, before, limit) as ActivityRow[])
+    : (db
+        .query('SELECT * FROM activity WHERE session_id=? ORDER BY id DESC LIMIT ?')
+        .all(sessionId, limit) as ActivityRow[])
+  const events = rows.reverse().map(mapActivity)
+  const oldest = events.length ? events[0].id : before ?? 0
+  const hasMore = oldest > 0
+    ? !!(db.query('SELECT id FROM activity WHERE session_id=? AND id<? LIMIT 1').get(sessionId, oldest) as { id: number } | undefined)
+    : false
+  return { events, hasMore, total }
 }

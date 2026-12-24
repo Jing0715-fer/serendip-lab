@@ -9,5 +9,8 @@
   },
   "dependencies": {
     "z-ai-web-dev-sdk": "^0.0.18"
+  },
+  "devDependencies": {
+    "bun-types": "^1.4.2"
   }
 }

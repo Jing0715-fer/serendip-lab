@@ -228,9 +228,10 @@ export function selectContradictionSubgraph(
     hypothesis: 0,
     question: 1,
     insight: 2,
-    evidence: 3,
-    gap: 4,
-    source: 5,
+    topic: 3,
+    evidence: 4,
+    gap: 5,
+    source: 6,
   };
 
   for (const startId of coreIds) {

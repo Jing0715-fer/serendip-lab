@@ -1,13 +1,16 @@
 'use client';
 
-// canvas-tab.tsx — 证据墙标签页：视图筛选、聚焦子栏、布局切换、批量操作与弹层编排
+// canvas-tab.tsx — 证据墙标签页：视图筛选、证据等级筛选、聚焦子栏、布局切换、批量操作与弹层编排
 import { useCallback, useMemo, useState } from 'react';
 import dynamic from 'next/dynamic';
-import { MapPin } from 'lucide-react';
+import { MapPin, Microscope, RotateCcw } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
+import { cn } from '@/lib/utils';
 import { useStudio } from '@/store/studio';
-import { NODE_KIND_LABEL, type EdgeRelation, type NodeKind } from '@/lib/types';
+import { EVIDENCE_LEVEL_LABEL, useI18n, useT } from '@/lib/i18n';
+import { NODE_KIND_LABEL, type EdgeRelation, type EvidenceLevel, type NodeKind } from '@/lib/types';
+import { EVIDENCE_LEVEL_COLOR } from '@/components/canvas/board-nodes';
 import { resolveCitationUrl } from '@/lib/citation';
 import {
   findDuplicateCitations,
@@ -41,12 +44,52 @@ const EvidenceBoard = dynamic(
       <div className="flex h-full w-full items-center justify-center bg-[#d9c7ad]">
         <div className="flex flex-col items-center gap-2 text-stone-600">
           <MapPin size={22} className="animate-bounce" />
-          <span className="text-[12px] tracking-wider">正在展开软木板…</span>
+          <span className="text-[12px] tracking-wider"><CanvasLoadingText /></span>
         </div>
       </div>
     ),
   }
 );
+
+function CanvasLoadingText() {
+  const t = useT();
+  return <>{t('canvas.loading')}</>;
+}
+
+/** 证据等级筛选 chip（Task 20）：等级色点 + 等级名，仅作用于带等级的 evidence 卡 */
+function LevelChip({
+  level,
+  hidden,
+  onToggle,
+}: {
+  level: EvidenceLevel;
+  hidden: boolean;
+  onToggle: () => void;
+}) {
+  const lang = useI18n((s) => s.lang);
+  const t = useT();
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      title={t('canvas.levelFilterHint')}
+      aria-pressed={!hidden}
+      className={cn(
+        'flex h-6 shrink-0 items-center gap-1.5 rounded-full border px-2 text-[10.5px] font-medium transition-all',
+        hidden
+          ? 'border-dashed border-stone-300/70 bg-transparent text-stone-400 opacity-55 dark:border-stone-600/70 dark:text-stone-500'
+          : 'border-stone-400/70 bg-white/80 text-stone-700 shadow-sm hover:border-[#a3450f]/50 dark:border-stone-500/70 dark:bg-stone-800/80 dark:text-stone-200 dark:hover:border-amber-500/50'
+      )}
+    >
+      <span
+        className="h-2 w-2 rounded-full border border-stone-500/30"
+        style={{ background: hidden ? 'transparent' : EVIDENCE_LEVEL_COLOR[level] }}
+        aria-hidden="true"
+      />
+      {EVIDENCE_LEVEL_LABEL[level][lang]}
+    </button>
+  );
+}
 
 export function CanvasTab() {
   const session = useStudio((s) => s.session);
@@ -62,9 +105,11 @@ export function CanvasTab() {
   const mergeBatch = useStudio((s) => s.mergeBatch);
   const batchNodes = useStudio((s) => s.batchNodes);
   const extendBudget = useStudio((s) => s.extendBudget);
+  const t = useT();
 
   const [verifyingRefs, setVerifyingRefs] = useState(false);
   const [activeKind, setActiveKind] = useState<NodeKind | null>(null);
+  const [hiddenLevels, setHiddenLevels] = useState<ReadonlySet<EvidenceLevel>>(() => new Set());
   const [backboneOnly, setBackboneOnly] = useState(false);
   const [contradictionsOnly, setContradictionsOnly] = useState(false);
   const [conflictStrictCore, setConflictStrictCore] = useState(false);
@@ -96,6 +141,23 @@ export function CanvasTab() {
   const [compareOpen, setCompareOpen] = useState(false);
   const [causalChainDepth, setCausalChainDepth] = useState<number>(4);
   const [causalChainIsolate, setCausalChainIsolate] = useState(false);
+
+  const presentLevels = useMemo(() => {
+    const seen = new Set<EvidenceLevel>();
+    for (const n of nodes) {
+      if (n.kind === 'evidence' && n.level) seen.add(n.level);
+    }
+    return (Object.keys(EVIDENCE_LEVEL_LABEL) as EvidenceLevel[]).filter((l) => seen.has(l));
+  }, [nodes]);
+
+  function toggleLevel(l: EvidenceLevel) {
+    setHiddenLevels((prev) => {
+      const next = new Set(prev);
+      if (next.has(l)) next.delete(l);
+      else next.add(l);
+      return next;
+    });
+  }
 
   const backbone = useMemo(() => selectBackboneSubgraph(nodes, edges), [nodes, edges]);
   const conflicts = useMemo(() => selectContradictionSubgraph(nodes, edges), [nodes, edges]);
@@ -152,9 +214,9 @@ export function CanvasTab() {
     const counts = new Map<string, number>();
     for (const n of baseNodes) {
       for (const raw of n.tags || []) {
-        const t = raw.trim();
-        if (!t) continue;
-        counts.set(t, (counts.get(t) ?? 0) + 1);
+        const tag = raw.trim();
+        if (!tag) continue;
+        counts.set(tag, (counts.get(tag) ?? 0) + 1);
       }
     }
     return Array.from(counts.entries())
@@ -169,7 +231,9 @@ export function CanvasTab() {
   }, [activeTags, tagStats]);
 
   const trimmedSearch = searchQuery.trim().toLowerCase();
-  const hasSubFilter = Boolean(trimmedSearch || starredOnly || unverifiedOnly || validActiveTags.length > 0);
+  const hasSubFilter = Boolean(
+    trimmedSearch || starredOnly || unverifiedOnly || validActiveTags.length > 0 || hiddenLevels.size > 0
+  );
   const isFilteredView = Boolean(
     (causalChain && causalChainIsolate) || activeQuestionLane || backboneOnly || contradictionsOnly || hasSubFilter
   );
@@ -179,6 +243,7 @@ export function CanvasTab() {
     const matched = baseNodes.filter((n) => {
       if (starredOnly && !n.starred) return false;
       if (unverifiedOnly && !(Array.isArray(n.tags) && n.tags.includes('unverified-ref'))) return false;
+      if (hiddenLevels.size > 0 && n.kind === 'evidence' && n.level && hiddenLevels.has(n.level)) return false;
       if (validActiveTags.length > 0) {
         const nodeTagSet = new Set((n.tags || []).map((t) => t.trim()));
         const tagOk =
@@ -198,7 +263,7 @@ export function CanvasTab() {
       displayNodes: matched,
       displayEdges: baseEdges.filter((e) => ids.has(e.source) && ids.has(e.target)),
     };
-  }, [baseNodes, baseEdges, hasSubFilter, starredOnly, unverifiedOnly, validActiveTags, tagMatchMode, trimmedSearch]);
+  }, [baseNodes, baseEdges, hasSubFilter, starredOnly, unverifiedOnly, hiddenLevels, validActiveTags, tagMatchMode, trimmedSearch]);
 
   const { groups: dupGroups, duplicateNodeIds } = useMemo(
     () => findDuplicateCitations(displayNodes),
@@ -472,6 +537,7 @@ export function CanvasTab() {
     setUnverifiedOnly(false);
     setActiveTags([]);
     setActiveKind(null);
+    setHiddenLevels(new Set());
     setActiveDupKey(null);
     setActiveQuestionId(null);
     setHiddenEdgeRelations(new Set());
@@ -540,6 +606,30 @@ export function CanvasTab() {
         onOpenLocalImport={() => setLocalImportOpen(true)}
         onOpenAddClue={() => setAddClue(true)}
       />
+
+      {/* 证据等级筛选条（Task 20）：当墙上存在定级 evidence 卡时出现 */}
+      {presentLevels.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 border-b border-stone-300/50 bg-[#f7f4ee]/60 px-3 py-1 dark:border-stone-800/60 dark:bg-[#171411]/60">
+          <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wider text-stone-400">
+            {t('canvas.levelLabel')}
+          </span>
+          {presentLevels.map((l) => (
+            <LevelChip key={l} level={l} hidden={hiddenLevels.has(l)} onToggle={() => toggleLevel(l)} />
+          ))}
+          {hiddenLevels.size > 0 && (
+            <button
+              type="button"
+              onClick={() => setHiddenLevels(new Set())}
+              title={t('canvas.filterReset')}
+              aria-label={t('canvas.filterReset')}
+              className="flex h-6 shrink-0 items-center gap-1 rounded-full border border-[#a3450f]/40 bg-[#fdf3d7]/70 px-2 text-[10.5px] font-medium text-[#8a380c] transition-colors hover:bg-[#fdf3d7] dark:border-amber-500/40 dark:bg-amber-950/40 dark:text-amber-300 dark:hover:bg-amber-950/70"
+            >
+              <RotateCcw size={10} />
+              <span className="hidden sm:inline">{t('canvas.filterReset')}</span>
+            </button>
+          )}
+        </div>
+      )}
 
       <QuestionSwimlaneBar
         lanes={questionSwimlanes}
@@ -667,13 +757,13 @@ export function CanvasTab() {
           <div className="flex h-full w-full flex-col items-center justify-center rounded-xl border-2 border-dashed border-[#b09468]/80 bg-[#e6dac6]/60 dark:border-[#4d4030] dark:bg-[#241d15]/60">
             <div className="flex flex-col items-center gap-3 px-6 text-center">
               <div className="flex h-14 w-14 items-center justify-center rounded-full border-2 border-dashed border-[#8a6f45] bg-white/40 text-2xl dark:bg-stone-900/40">
-                🕵️
+                <Microscope size={24} className="text-[#8a6f45]" />
               </div>
               <div className="font-display text-[16px] font-bold text-[#5e4626] dark:text-[#d5be98]">
-                证据墙空空如也
+                {t('canvas.emptyTitle')}
               </div>
-              <p className="max-w-[360px] text-[12.5px] leading-relaxed text-[#7c633f] dark:text-[#a89370]">
-                先在对谈室和 Serendip 聊聊你的好奇心；进入自主调查后，侦探检索到的文献证据、假说与洞见会被一张张钉到这里，并用红绳串起它们的关系。
+              <p className="max-w-[380px] text-[12.5px] leading-relaxed text-[#7c633f] dark:text-[#a89370]">
+                {t('canvas.emptyBody')}
               </p>
             </div>
           </div>
@@ -742,6 +832,8 @@ export function CanvasTab() {
             onPositionsChange={(positions) => {
               if (!isFilteredView) saveLayout(positions);
             }}
+            search={searchQuery}
+            hiddenLevels={hiddenLevels}
           />
         )}
 

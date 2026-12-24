@@ -3,6 +3,7 @@
 import { create } from 'zustand';
 import { toast } from 'sonner';
 import { agentApi } from '@/lib/agent-api';
+import { PHASE_LABEL, STATUS_LABEL, currentLang } from '@/lib/i18n';
 import type {
   ActivityEvent,
   AgentStatus,
@@ -12,7 +13,9 @@ import type {
   EdgeRelation,
   ExperimentDesignRow,
   ExperimentVerifyStatus,
+  Exploration,
   NarrativeSnapshot,
+  PendingFinal,
   Plan,
   ResearchDirections,
   ResearchQuestion,
@@ -21,6 +24,7 @@ import type {
   SessionState,
   SessionSummary,
   Stats,
+  TaskRecord,
 } from '@/lib/types';
 
 // ---------- SSE 事件（与后端 emitter.ts 一一对应） ----------
@@ -31,9 +35,10 @@ export type AgentEvent =
   | { type: 'thought'; step: number; text: string }
   | { type: 'tool_call'; callId: string; tool: string; args: Record<string, unknown>; step: number }
   | { type: 'tool_result'; callId: string; tool: string; ok: boolean; summary: string; durationMs: number; step: number }
-  | { type: 'state'; nodes: BoardNode[]; edges: BoardEdge[]; narrative: string; narrativeSnapshot?: NarrativeSnapshot | null; questions: ResearchQuestion[]; plan: Plan | null; stats: Stats; phase: SessionPhase; status: AgentStatus }
+  | { type: 'state'; nodes: BoardNode[]; edges: BoardEdge[]; narrative: string; narrativeSnapshot?: NarrativeSnapshot | null; questions: ResearchQuestion[]; plan: Plan | null; taskHistory?: TaskRecord[]; stats: Stats; phase: SessionPhase; status: AgentStatus; pendingFinal?: PendingFinal | null }
   | { type: 'plan'; plan: Plan }
   | ({ type: 'directions' } & ResearchDirections)
+  | { type: 'explore'; nodeId: string; exploration: Exploration }
   | { type: 'done'; reason: string; summary: string }
   | { type: 'error'; message: string };
 
@@ -45,7 +50,7 @@ export type ToolRunning = {
   ts: number;
 };
 
-const ACTIVITY_CAP = 300;
+const ACTIVITY_CAP = 1000; // Task 29：300 → 1000——分页加载历史后不被滚动窗口立即剪掉（20 分钟调研全量事件 ~400 条）
 const LIVE_TTL_MS = 5000;
 
 type StudioState = {
@@ -60,9 +65,32 @@ type StudioState = {
   narrativeBusy: boolean;
   questions: ResearchQuestion[];
   plan: Plan | null;
+  /** Task 30：跨轮任务历史（state 快照随发） */
+  taskHistory: TaskRecord[];
   directions: ResearchDirections | null;
   stats: Stats | null;
   activity: ActivityEvent[];
+  // ---- 活动日志分页（Task 29 P1-③） ----
+  /** 会话 DB 中还有早于初始 240 条载荷的历史事件 */
+  activityHasMore: boolean;
+  /** 「加载更早」请求进行中 */
+  activityLoading: boolean;
+
+  // ---- 课题探索闭环（Task 16） ----
+  explorations: Record<string, Exploration>;
+  exploreBusy: Record<string, 'plan' | 'feedback'>;
+  exploreNodeId: string | null;
+  exploreOpen: boolean;
+
+  // ---- 反馈续研飞轮 / 综述重梳理（Task 20） ----
+  /** 探索反馈推导出的下一轮聚焦点：预填进续研对话框后立即消费置 null */
+  researchPreset: string | null;
+  /** 综述重梳理进行中（POST resynthesize 已受理，等待 SSE phase(done)） */
+  resyncBusy: boolean;
+
+  // ---- 延迟收官（Task 23）：最终综述因配额受限丢失 → 自动/手动补齐 ----
+  /** 手动补收官进行中（POST finalize 已受理，等待 SSE phase(done)/state） */
+  finalizeBusy: boolean;
 
   // ---- 瞬态 ----
   connected: boolean;
@@ -84,6 +112,8 @@ type StudioState = {
   init: () => Promise<void>;
   refreshSessions: () => Promise<void>;
   loadSession: (id: string) => Promise<void>;
+  /** Task 29 P1-③：向更早翻页加载活动日志（游标 = 当前最早 db id） */
+  loadEarlierActivity: () => Promise<void>;
   createSession: (opts?: { demo?: boolean }) => Promise<void>;
   importSession: (snapshot: unknown) => Promise<SessionFull>;
   deleteSession: (id: string) => Promise<void>;
@@ -161,6 +191,14 @@ type StudioState = {
     linkedNodeId?: string | null;
     fallbackRows?: ExperimentDesignRow[];
   }) => Promise<ResearchDirections | null>;
+  openExplore: (nodeId: string) => void;
+  setExploreOpen: (v: boolean) => void;
+  generateExplorePlan: (nodeId: string) => Promise<void>;
+  regenerateExplorePlan: (nodeId: string) => Promise<void>;
+  submitExploreFeedback: (nodeId: string, text: string) => Promise<void>;
+  setResearchPreset: (focus: string | null) => void;
+  resynthesize: () => Promise<void>;
+  finalizeNow: () => Promise<void>;
   applyEvent: (ev: AgentEvent) => void;
   setConnected: (v: boolean) => void;
   openInspector: (nodeId: string | null) => void;
@@ -242,8 +280,8 @@ function reconcileEdges(prev: BoardEdge[], next: BoardEdge[]): BoardEdge[] {
 }
 
 function ingestState(
-  s: Pick<StudioState, 'nodes' | 'edges' | 'narrative' | 'narrativeSnapshot' | 'questions' | 'plan' | 'stats' | 'session'>,
-  st: { nodes?: BoardNode[]; edges?: BoardEdge[]; narrative?: string; narrativeSnapshot?: NarrativeSnapshot | null; questions?: ResearchQuestion[]; plan?: Plan | null; stats?: Stats; phase?: SessionPhase; status?: AgentStatus }
+  s: Pick<StudioState, 'nodes' | 'edges' | 'narrative' | 'narrativeSnapshot' | 'questions' | 'plan' | 'taskHistory' | 'stats' | 'session'>,
+  st: { nodes?: BoardNode[]; edges?: BoardEdge[]; narrative?: string; narrativeSnapshot?: NarrativeSnapshot | null; questions?: ResearchQuestion[]; plan?: Plan | null; taskHistory?: TaskRecord[]; stats?: Stats; phase?: SessionPhase; status?: AgentStatus; pendingFinal?: PendingFinal | null }
 ): Record<string, unknown> {
   const prevIds = new Set(s.nodes.map((n) => n.id));
   const newNodes = st.nodes ? reconcileNodes(s.nodes, st.nodes) : s.nodes;
@@ -256,12 +294,19 @@ function ingestState(
     narrativeSnapshot: st.narrativeSnapshot !== undefined ? st.narrativeSnapshot : s.narrativeSnapshot,
     questions: st.questions ?? s.questions,
     plan: st.plan !== undefined ? st.plan : s.plan,
+    // Task 30：跨轮任务历史（state 事件未携带时保留现值）
+    taskHistory: st.taskHistory ?? s.taskHistory,
     stats: st.stats ?? s.stats,
   };
+  // Task 23：pendingFinal 随快照更新（sweeper 补齐成功 → null 横幅自动消失；失败重试 → attempts 增长）
+  if (st.pendingFinal !== undefined && s.session) {
+    patch.session = { ...(patch.session as SessionFull | undefined ?? s.session), pendingFinal: st.pendingFinal };
+  }
   if (st.phase && s.session) {
-    const nextStatus = st.status ?? s.session.status;
-    if (s.session.phase !== st.phase || s.session.status !== nextStatus) {
-      patch.session = { ...s.session, phase: st.phase, status: nextStatus };
+    const baseSession = (patch.session as SessionFull | undefined) ?? s.session;
+    const nextStatus = st.status ?? baseSession.status;
+    if (baseSession.phase !== st.phase || baseSession.status !== nextStatus) {
+      patch.session = { ...baseSession, phase: st.phase, status: nextStatus };
     }
   }
   if (fresh.length) {
@@ -294,9 +339,19 @@ export const useStudio = create<StudioState>((set, get) => ({
   narrativeBusy: false,
   questions: [],
   plan: null,
+  taskHistory: [],
   directions: null,
   stats: null,
   activity: [],
+  activityHasMore: false,
+  activityLoading: false,
+  explorations: {},
+  exploreBusy: {},
+  exploreNodeId: null,
+  exploreOpen: false,
+  researchPreset: null,
+  resyncBusy: false,
+  finalizeBusy: false,
 
   connected: false,
   bootstrapping: false,
@@ -338,6 +393,10 @@ export const useStudio = create<StudioState>((set, get) => ({
     set({ loadingSession: true, inspectorNodeId: null, toolRunning: null, lastThought: null });
     try {
       const st: SessionState = await agentApi.getSession(id);
+      const explorations: Record<string, Exploration> = {};
+      for (const e of st.explorations ?? []) {
+        explorations[e.nodeId] = e;
+      }
       set({
         session: st.session,
         messages: st.messages,
@@ -348,19 +407,55 @@ export const useStudio = create<StudioState>((set, get) => ({
         narrativeBusy: false,
         questions: st.questions,
         plan: st.plan,
+        // Task 30：跨轮任务历史（含前轮已完成任务与轨迹小结）
+        taskHistory: st.taskHistory ?? [],
         directions: st.directions ?? null,
         stats: st.stats,
         activity: st.activity,
+        activityHasMore: st.activityMore ?? false,
+        activityLoading: false,
+        explorations,
+        exploreBusy: {},
         interviewBusy: false,
         liveIds: [],
+        // 防串会话：切换会话时清掉上一会话的续研预填
+        researchPreset: null,
       });
     } finally {
       set({ loadingSession: false });
     }
   },
 
+  // Task 29 P1-③：向更早翻页加载活动日志（游标 = 当前最早 db id，live 事件字符串 id 不参与分页）
+  loadEarlierActivity: async () => {
+    const { session, activity, activityLoading } = get();
+    if (!session || activityLoading) return;
+    const oldestDb = activity.find((ev) => {
+      const idVal: unknown = ev.id;
+      if (typeof idVal === 'number') return Number.isFinite(idVal);
+      return typeof idVal === 'string' && /^\d+$/.test(idVal);
+    });
+    if (!oldestDb) {
+      set({ activityHasMore: false });
+      return;
+    }
+    const beforeId = Number(oldestDb.id);
+    set({ activityLoading: true });
+    try {
+      const r = await agentApi.listActivity(session.id, beforeId, 100);
+      const existing = new Set(activity.map((e) => e.id));
+      const older = r.events.filter((e) => !existing.has(e.id));
+      set({
+        activity: older.length ? [...older, ...activity] : activity,
+        activityHasMore: r.hasMore,
+      });
+    } finally {
+      set({ activityLoading: false });
+    }
+  },
+
   createSession: async (opts) => {
-    const r = await agentApi.createSession(opts);
+    const r = await agentApi.createSession({ lang: currentLang(), ...opts });
     await get().refreshSessions();
     await get().loadSession(r.session.id);
   },
@@ -408,7 +503,7 @@ export const useStudio = create<StudioState>((set, get) => ({
 
     const sessionId = s.session.id;
     try {
-      await agentApi.chat(sessionId, trimmed);
+      await agentApi.chat(sessionId, trimmed, currentLang());
     } catch (e) {
       if (optimistic) set({ messages: get().messages.filter((m) => m.id !== optimistic.id) });
       set({ interviewBusy: false });
@@ -423,7 +518,10 @@ export const useStudio = create<StudioState>((set, get) => ({
         cur.interviewBusy &&
         !awaiting // awaiting 场景由 phase 事件解除
       ) {
-        void cur.loadSession(sessionId).then(() => useStudio.setState({ interviewBusy: false }));
+        void cur
+          .loadSession(sessionId)
+          .then(() => useStudio.setState({ interviewBusy: false }))
+          .catch(() => useStudio.setState({ interviewBusy: false })); // 拉全量失败也解锁，避免输入框永久锁死
       }
     }, 46000);
   },
@@ -431,7 +529,7 @@ export const useStudio = create<StudioState>((set, get) => ({
   startResearch: async (opts) => {
     const s = get();
     if (!s.session) return;
-    await agentApi.research(s.session.id, opts);
+    await agentApi.research(s.session.id, { ...opts, lang: currentLang() });
     set({ researchDialogOpen: false, mobileView: 'workspace' });
   },
 
@@ -450,10 +548,9 @@ export const useStudio = create<StudioState>((set, get) => ({
     if (!s.session) return;
     const sid = s.session.id;
     await agentApi.control(sid, action);
-    // phase/status 变化经 SSE phase 事件到达；1.2s 后兜底刷新
     setTimeout(() => {
       const cur = useStudio.getState();
-      if (cur.session?.id === sid) void cur.loadSession(sid);
+      if (cur.session?.id === sid) void cur.loadSession(sid).catch(() => undefined);
     }, 1200);
   },
 
@@ -630,7 +727,13 @@ export const useStudio = create<StudioState>((set, get) => ({
     if (saveLayoutTimer) clearTimeout(saveLayoutTimer);
     saveLayoutTimer = setTimeout(() => {
       saveLayoutTimer = null;
-      void agentApi.saveLayout(sid, positions).catch(() => undefined);
+      void agentApi.saveLayout(sid, positions).catch(() => {
+        toast.error(
+          currentLang() === 'zh'
+            ? '画布布局保存失败，刷新后将恢复到上次保存的排布'
+            : 'Failed to save the layout — refresh will restore the last saved arrangement'
+        );
+      });
     }, 250);
   },
 
@@ -680,23 +783,34 @@ export const useStudio = create<StudioState>((set, get) => ({
     const s = get();
     if (!s.session || s.directionsBusy) return;
     if (s.nodes.length < 3) {
-      toast.error('证据墙节点太少——先让 Serendip 完成至少一轮调查，再来提炼深研方向');
+      toast.error(
+        currentLang() === 'zh'
+          ? '证据墙节点太少——先让 Serendip 完成至少一轮自主研究，再来提炼深研方向'
+          : 'Too few cards on the wall — finish an autonomous research run first'
+      );
       return;
     }
     const sid = s.session.id;
     set({ directionsBusy: true });
     try {
-      await agentApi.generateDirections(sid);
+      await agentApi.generateDirections(sid, currentLang());
     } catch (e) {
       set({ directionsBusy: false });
-      toast.error(`深研方向生成启动失败：${e instanceof Error ? e.message : String(e)}`);
+      toast.error(
+        currentLang() === 'zh'
+          ? `深研方向生成启动失败：${e instanceof Error ? e.message : String(e)}`
+          : `Failed to start path distillation: ${e instanceof Error ? e.message : String(e)}`
+      );
       return;
     }
     // SSE 掉线兑底：120s 后仍未收到 directions 事件 → 拉全量恢复
     setTimeout(() => {
       const cur = useStudio.getState();
       if (cur.session?.id === sid && cur.directionsBusy) {
-        void cur.loadSession(sid).then(() => useStudio.setState({ directionsBusy: false }));
+        void cur
+          .loadSession(sid)
+          .then(() => useStudio.setState({ directionsBusy: false }))
+          .catch(() => useStudio.setState({ directionsBusy: false }));
       }
     }, 120000);
   },
@@ -705,7 +819,6 @@ export const useStudio = create<StudioState>((set, get) => ({
     const s = get();
     if (!s.session || !s.directions) return null;
     const prev = s.directions;
-    // 乐观更新本地深研方向状态
     const nextDirs: ResearchDirections = {
       ...prev,
       directions: prev.directions.map((dir, di) => {
@@ -742,6 +855,171 @@ export const useStudio = create<StudioState>((set, get) => ({
     }
   },
 
+  // ---------- 课题探索闭环（Task 16） ----------
+
+  openExplore: (nodeId) => set({ exploreNodeId: nodeId, exploreOpen: true }),
+  setExploreOpen: (v) => set({ exploreOpen: v }),
+
+  setResearchPreset: (focus) =>
+    set(
+      focus != null
+        ? { researchPreset: focus, researchDialogOpen: true, exploreOpen: false }
+        : { researchPreset: null }
+    ),
+
+  resynthesize: async () => {
+    const s = get();
+    if (!s.session || s.resyncBusy) return;
+    if (isAgentWorking(s.session.status)) return;
+    if (s.nodes.length === 0) return;
+    const sid = s.session.id;
+    set({ resyncBusy: true });
+    try {
+      await agentApi.resynthesize(sid, currentLang());
+    } catch (e) {
+      set({ resyncBusy: false });
+      toast.error(
+        currentLang() === 'zh'
+          ? `重梳理启动失败：${e instanceof Error ? e.message : String(e)}`
+          : `Failed to start re-synthesis: ${e instanceof Error ? e.message : String(e)}`
+      );
+      return;
+    }
+    setTimeout(() => {
+      const cur = useStudio.getState();
+      if (cur.session?.id === sid && cur.resyncBusy) {
+        void cur
+          .loadSession(sid)
+          .then(() => useStudio.setState({ resyncBusy: false }))
+          .catch(() => useStudio.setState({ resyncBusy: false }));
+      }
+    }, 200000);
+  },
+
+  finalizeNow: async () => {
+    const s = get();
+    if (!s.session || s.finalizeBusy) return;
+    if (isAgentWorking(s.session.status)) return;
+    if (s.nodes.length === 0) return;
+    const sid = s.session.id;
+    set({ finalizeBusy: true });
+    try {
+      await agentApi.finalize(sid, currentLang());
+    } catch (e) {
+      set({ finalizeBusy: false });
+      toast.error(
+        currentLang() === 'zh'
+          ? `补收官启动失败：${e instanceof Error ? e.message : String(e)}`
+          : `Failed to start finalization: ${e instanceof Error ? e.message : String(e)}`
+      );
+      return;
+    }
+    setTimeout(() => {
+      const cur = useStudio.getState();
+      if (cur.session?.id === sid && cur.finalizeBusy) {
+        void cur
+          .loadSession(sid)
+          .then(() => useStudio.setState({ finalizeBusy: false }))
+          .catch(() => useStudio.setState({ finalizeBusy: false }));
+      }
+    }, 200000);
+  },
+
+  generateExplorePlan: async (nodeId) => {
+    const s = get();
+    if (!s.session || s.exploreBusy[nodeId]) return;
+    if (s.explorations[nodeId]) return;
+    const sid = s.session.id;
+    set({ exploreBusy: { ...s.exploreBusy, [nodeId]: 'plan' } });
+    try {
+      await agentApi.generateExplorePlan(sid, nodeId, currentLang());
+    } catch (e) {
+      const next = { ...get().exploreBusy };
+      delete next[nodeId];
+      set({ exploreBusy: next });
+      toast.error(
+        currentLang() === 'zh'
+          ? `探索方案生成启动失败：${e instanceof Error ? e.message : String(e)}`
+          : `Failed to start plan generation: ${e instanceof Error ? e.message : String(e)}`
+      );
+      return;
+    }
+    setTimeout(() => {
+      const cur = useStudio.getState();
+      if (cur.session?.id === sid && cur.exploreBusy[nodeId]) {
+        void cur
+          .loadSession(sid)
+          .then(() => {
+            const b = { ...useStudio.getState().exploreBusy };
+            delete b[nodeId];
+            useStudio.setState({ exploreBusy: b });
+          })
+          .catch(() => {
+            const b = { ...useStudio.getState().exploreBusy };
+            delete b[nodeId];
+            useStudio.setState({ exploreBusy: b });
+          });
+      }
+    }, 150000);
+  },
+
+  regenerateExplorePlan: async (nodeId) => {
+    const s = get();
+    if (!s.session || s.exploreBusy[nodeId]) return;
+    const sid = s.session.id;
+    set({ exploreBusy: { ...s.exploreBusy, [nodeId]: 'plan' } });
+    try {
+      await agentApi.regenerateExplorePlan(sid, nodeId, currentLang());
+    } catch (e) {
+      const next = { ...get().exploreBusy };
+      delete next[nodeId];
+      set({ exploreBusy: next });
+      toast.error(
+        currentLang() === 'zh'
+          ? `重新生成失败：${e instanceof Error ? e.message : String(e)}`
+          : `Failed to regenerate: ${e instanceof Error ? e.message : String(e)}`
+      );
+    }
+  },
+
+  submitExploreFeedback: async (nodeId, text) => {
+    const s = get();
+    if (!s.session || s.exploreBusy[nodeId]) return;
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    const sid = s.session.id;
+    set({ exploreBusy: { ...s.exploreBusy, [nodeId]: 'feedback' } });
+    try {
+      await agentApi.submitExploreFeedback(sid, nodeId, trimmed, currentLang());
+    } catch (e) {
+      const next = { ...get().exploreBusy };
+      delete next[nodeId];
+      set({ exploreBusy: next });
+      toast.error(
+        currentLang() === 'zh'
+          ? `反馈提交失败：${e instanceof Error ? e.message : String(e)}`
+          : `Failed to submit feedback: ${e instanceof Error ? e.message : String(e)}`
+      );
+      return;
+    }
+    setTimeout(() => {
+      const cur = useStudio.getState();
+      if (cur.session?.id === sid && cur.exploreBusy[nodeId]) {
+        void cur
+          .loadSession(sid)
+          .then(() => {
+            const b = { ...useStudio.getState().exploreBusy };
+            delete b[nodeId];
+            useStudio.setState({ exploreBusy: b });
+          })
+          .catch(() => {
+            const b = { ...useStudio.getState().exploreBusy };
+            delete b[nodeId];
+            useStudio.setState({ exploreBusy: b });
+          });
+      }
+    }, 180000);
+  },
   applyEvent: (ev) => {
     const s = get();
     switch (ev.type) {
@@ -788,11 +1066,37 @@ export const useStudio = create<StudioState>((set, get) => ({
             id: evtId('phase'),
             ts: Date.now(),
             type: 'phase',
-            summary: `阶段切换 → ${ev.phase} / ${ev.status}`,
+            summary: `→ ${PHASE_LABEL[ev.phase][currentLang()]} · ${STATUS_LABEL[ev.status][currentLang()]}`,
           }),
         });
-        if (ev.status === 'done' || ev.status === 'idle' || ev.status === 'error') {
+        // 用户回答 ask_user 后后端恢复研究（status→running）——此时也解锁输入框，
+        // 否则要等到下一次阶段性综合才能继续补充素材
+        if (
+          ev.status === 'done' ||
+          ev.status === 'idle' ||
+          ev.status === 'error' ||
+          ev.status === 'running' ||
+          ev.status === 'thinking'
+        ) {
           set({ toolRunning: null, interviewBusy: false });
+        }
+        // 综述重梳理完成（Task 20）：phase(done) 到达 → 解锁 + 提示（narrative 由后续 state 快照带回）
+        if (s.resyncBusy && ev.status === 'done') {
+          set({ resyncBusy: false });
+          toast.success(
+            currentLang() === 'zh'
+              ? '综述已按最新证据墙重新梳理'
+              : 'Review re-synthesized from the latest wall'
+          );
+        }
+        // 手动补收官完成（Task 23）：phase(done) 到达 → 解锁 + 提示（pendingFinal 清零由 state 快照带回）
+        if (s.finalizeBusy && ev.status === 'done') {
+          set({ finalizeBusy: false });
+          toast.success(
+            currentLang() === 'zh'
+              ? '补收官完成：最终综述已补齐'
+              : 'Finalization done: the final review is ready'
+          );
         }
         break;
       }
@@ -818,7 +1122,7 @@ export const useStudio = create<StudioState>((set, get) => ({
             type: 'tool_call',
             tool: ev.tool,
             step: ev.step,
-            summary: `调用 ${ev.tool}`,
+            summary: `→ ${ev.tool}`,
           }),
         });
         break;
@@ -859,13 +1163,29 @@ export const useStudio = create<StudioState>((set, get) => ({
         });
         break;
       }
+      case 'explore': {
+        // 课题探索闭环：方案生成 / 反馈推导结果（含重整后的证据墙 state 快照由独立 state 事件到达）
+        const busy = { ...s.exploreBusy };
+        delete busy[ev.nodeId];
+        set({
+          explorations: { ...s.explorations, [ev.nodeId]: ev.exploration },
+          exploreBusy: busy,
+        });
+        break;
+      }
       case 'done': {
         set({ toolRunning: null, interviewBusy: false });
         void get().refreshSessions();
         break;
       }
       case 'error': {
-        set({ toolRunning: null, interviewBusy: false, directionsBusy: false });
+        // 探索任务失败也会广播 error → 同步清 busy，避免按钮永久锁死
+        const busy = { ...s.exploreBusy };
+        for (const k of Object.keys(busy)) delete busy[k];
+        set({ toolRunning: null, interviewBusy: false, directionsBusy: false, exploreBusy: busy, resyncBusy: false, finalizeBusy: false });
+        if (ev.message) {
+          toast.error(ev.message);
+        }
         break;
       }
     }

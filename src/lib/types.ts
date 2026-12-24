@@ -24,7 +24,8 @@ export type NodeKind =
   | 'evidence'
   | 'insight'
   | 'source'
-  | 'gap';
+  | 'gap'
+  | 'topic';
 
 export type EdgeRelation =
   | 'supports'
@@ -32,6 +33,11 @@ export type EdgeRelation =
   | 'relates'
   | 'derives'
   | 'answers';
+
+/** 证据等级（Task 20）：调查员钉证据时标注的研究类型等级
+ *  user 用户一手数据 > rct 临床RCT > cohort 队列研究 > animal 动物因果
+ *  > invitro 体外/细胞 > computational 计算推断；null = 未定级（老数据不显示徽章） */
+export type EvidenceLevel = 'user' | 'rct' | 'cohort' | 'animal' | 'invitro' | 'computational';
 
 export type BoardNode = {
   id: string;
@@ -43,6 +49,8 @@ export type BoardNode = {
   tags: string[];
   sourceUrl: string | null;
   sourceRef: string | null;
+  /** 证据等级：仅 evidence 卡使用；null/缺省 = 未定级 */
+  level?: EvidenceLevel | null;
   confidence: number | null;
   starred: boolean;
   pinnedBy: 'agent' | 'user';
@@ -145,6 +153,47 @@ export type ResearchDirections = {
   directions: ResearchDirection[];
 };
 
+/* ---------------- 课题探索闭环（Task 16：单课题方案 + 反馈推导循环） ---------------- */
+
+export type ExploreStep = {
+  step: string;
+  detail: string;
+  duration?: string;
+};
+
+export type TopicPlan = {
+  objective: string;
+  hypothesis: string;
+  keyQuestions: string[];
+  design: ExploreStep[];
+  methods: string[];
+  metrics: string[];
+  expectedOutcome: string;
+  risks?: string;
+};
+
+export type ExploreVerdict = 'supports' | 'contradicts' | 'mixed' | 'inconclusive' | 'refined';
+
+export type FeedbackRound = {
+  n: number;
+  feedback: string;
+  analysis: string;
+  verdict: ExploreVerdict;
+  logicUpdates: string[];
+  nextSteps: string[];
+  planPatch: Partial<TopicPlan> | null;
+  createdAt: number;
+};
+
+export type Exploration = {
+  nodeId: string;
+  topicTitle: string;
+  generatedAt: number;
+  updatedAt: number;
+  plan: TopicPlan;
+  rounds: FeedbackRound[];
+};
+
 export type Stats = {
   stepsUsed: number;
   maxSteps: number;
@@ -178,6 +227,34 @@ export type SessionSummary = {
   updatedAt: number;
   counts: { messages: number; nodes: number; edges: number; questions: number };
   hasNarrative: boolean;
+  /** 延迟收官标记（Task 23）：最终综述待补齐 */
+  hasPendingFinal: boolean;
+};
+
+/** 延迟收官状态（Task 23）：最终综合因配额/服务受限失败，等待自动/手动补收官 */
+export type PendingFinal = {
+  since: number;
+  attempts: number;
+  lastAttemptAt?: number;
+  error: string;
+};
+
+/** 任务历史记录（Task 30）：任务闭环时追加落库，跨轮永久留存（savePlan 每轮覆盖的补救） */
+export type TaskRecord = {
+  id: number;
+  sessionId: string;
+  taskId: string;
+  /** 研究轮次（1 起） */
+  round: number;
+  goal: string;
+  why: string;
+  /** finish_task 小结或步数封口轨迹小结 */
+  summary: string;
+  /** 本任务新钉 evidence/source 卡数 */
+  pinned: number;
+  /** 本任务检索/精读动作数 */
+  searches: number;
+  closedAt: number;
 };
 
 export type SessionFull = {
@@ -189,6 +266,7 @@ export type SessionFull = {
   updatedAt: number;
   ready: boolean;
   budget: { maxSteps: number; maxMinutes: number };
+  pendingFinal: PendingFinal | null;
 };
 
 export type NarrativeSnapshot = {
@@ -375,47 +453,54 @@ export type SessionState = {
   narrativeSnapshot?: NarrativeSnapshot | null;
   questions: ResearchQuestion[];
   plan: Plan | null;
+  /** Task 30：跨轮任务历史（前轮已完成任务不再随 savePlan 覆盖丢失） */
+  taskHistory?: TaskRecord[];
   directions: ResearchDirections | null;
+  explorations: Exploration[] | null;
   stats: Stats;
   activity: ActivityEvent[];
+  /** Task 29：活动日志超出初始 240 条载荷——前端「加载更早」可见性依据 */
+  activityMore?: boolean;
 };
 
+/* 默认中文标签表（供尚未双语化的局部子组件与纯函数模块使用；双语组件可直接使用 @/lib/i18n） */
 export const NODE_KIND_LABEL: Record<NodeKind, string> = {
-  question: '核心问题',
+  question: '待解问题',
   hypothesis: '假说',
   evidence: '证据',
   insight: '洞见',
   source: '文献源',
-  gap: '待查',
+  gap: '知识空白',
+  topic: '深研课题',
 };
 
 export const EDGE_RELATION_LABEL: Record<EdgeRelation, string> = {
   supports: '支持',
-  contradicts: '矛盾',
-  relates: '相关',
-  derives: '推出',
-  answers: '回答',
+  contradicts: '反驳',
+  relates: '关联',
+  derives: '衍生',
+  answers: '回应',
 };
 
 export const PHASE_LABEL: Record<SessionPhase, string> = {
-  interview: '苏格拉底访谈',
-  planning: '部署调查',
-  investigating: '调查中',
-  synthesizing: '结案推演',
-  awaiting_user: '等你回应',
-  done: '已结案',
+  interview: '对谈澄清',
+  planning: '制定方案',
+  investigating: '自主调查',
+  synthesizing: '综合梳理',
+  awaiting_user: '等待回复',
+  done: '阶段完成',
+};
+
+export const AGENT_FACE_LABEL: Record<AgentFace, string> = {
+  interviewer: '访谈官',
+  planner: '规划师',
+  investigator: '调查员',
+  synthesizer: '综合师',
 };
 
 /* ---------------- LLM 配置（agent-service /llm-config） ---------------- */
 
 export type AgentFace = 'interviewer' | 'planner' | 'investigator' | 'synthesizer';
-
-export const AGENT_FACE_LABEL: Record<AgentFace, string> = {
-  interviewer: '访谈者',
-  planner: '规划师',
-  investigator: '调查员',
-  synthesizer: '综合师',
-};
 
 export type ProviderModelInfo = { id: string; name: string; contextWindow?: number };
 

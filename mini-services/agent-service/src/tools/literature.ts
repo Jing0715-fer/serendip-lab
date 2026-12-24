@@ -5,6 +5,14 @@ import { EUTILS, eutils, getJson, getText } from './http'
 const EPMC_BASE = 'https://www.ebi.ac.uk/europepmc/webservices/rest'
 const OPENALEX_BASE = 'https://api.openalex.org'
 
+function emptySearchHint(query: string): string {
+  const tips: string[] = []
+  if (/\b(AND|OR|NOT)\b/i.test(query)) tips.push('去掉部分 AND/OR 子句（复合布尔式是零命中最常见原因）')
+  if (query.length > 60) tips.push('缩短检索式，只保留 2-3 个核心概念')
+  tips.push('换同义词或更宽的上位词（如具体分子名→类名、缩写→全称）')
+  return `0 命中建议：${tips.join('；')}；或改用 europepmc_search / openalex_search 交叉检索`
+}
+
 export async function pubmedSearch(args: { query: string; max?: number }) {
   const query = String(args.query || '').trim()
   if (!query) return { error: '缺少 query 参数' }
@@ -14,7 +22,7 @@ export async function pubmedSearch(args: { query: string; max?: number }) {
   )
   const ids: string[] = es?.esearchresult?.idlist || []
   const total = Number(es?.esearchresult?.count || 0)
-  if (!ids.length) return { tool: 'pubmed_search', query, total: 0, results: [], note: '用 pubmed_fetch 获取摘要' }
+  if (!ids.length) return { tool: 'pubmed_search', query, total: 0, results: [], note: emptySearchHint(query) }
   const sum = await eutils(() => getJson(`${EUTILS}/esummary.fcgi?db=pubmed&retmode=json&id=${ids.join(',')}`))
   const results = ids.map((pmid) => {
     const r = sum?.result?.[pmid] || {}
@@ -34,7 +42,7 @@ export async function pubmedFetch(args: { pmids: string[] | string }) {
   pmids = pmids.map((s) => String(s).trim()).filter(Boolean).slice(0, 5)
   if (!pmids.length) return { error: '缺少 pmids 参数（≤5 个）' }
   const xml = await eutils(() => getText(`${EUTILS}/efetch.fcgi?db=pubmed&retmode=xml&id=${pmids.join(',')}`))
-  const articles: { pmid: string; title: string; abstract: string }[] = []
+  const articles: { pmid: string; title: string; abstract: string; fullText?: string }[] = []
   const blocks = xml.match(/<PubmedArticle>[\s\S]*?<\/PubmedArticle>/g) || []
   for (const b of blocks) {
     const pmidM = b.match(/<PMID[^>]*>(\d+)<\/PMID>/)
@@ -49,7 +57,43 @@ export async function pubmedFetch(args: { pmids: string[] | string }) {
     })
   }
   if (!articles.length) return { error: 'efetch 未解析到文章（XML 格式异常或无结果）' }
-  return { articles }
+  try {
+    const q = pmids.map((p) => `EXT_ID:${p}`).join(' OR ')
+    const byPmid = new Map<string, string>()
+    try {
+      const j = await getJson(
+        `${EPMC_BASE}/search?query=${encodeURIComponent(q)}&format=json&resultType=core&pageSize=25`
+      )
+      for (const r of j?.resultList?.result || []) {
+        const pmid = String(r?.pmid || r?.extId || '')
+        const pmcid = String(r?.pmcid || '')
+        if (pmid && pmcid && (r?.isOpenAccess === 'Y' || r?.inEPMC === 'Y')) byPmid.set(pmid, pmcid)
+      }
+    } catch { /* EuropePMC search 失败 → 空 mapping，纯摘要 + note */ }
+    const targets = articles.filter((a) => byPmid.has(a.pmid)).slice(0, 3)
+    const fulls = await Promise.allSettled(
+      targets.map((a) =>
+        getText(`${EPMC_BASE}/${byPmid.get(a.pmid)}/fullTextXML`).then((fx) => {
+          const body = fx.match(/<body[\s\S]*?<\/body>/)?.[0] ?? ''
+          return decodeEntities(body.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()).slice(0, 1200)
+        })
+      )
+    )
+    let fullCount = 0
+    targets.forEach((a, i) => {
+      const r = fulls[i]
+      if (r.status === 'fulfilled' && r.value.length > 80) {
+        a.fullText = r.value
+        fullCount++
+      }
+    })
+    const note = fullCount
+      ? `已自动补齐 ${fullCount} 篇开放获取全文（fullText 字段）；其余仅摘要可得，需要更多细节时可 web_read 该文献的 DOI 落地页/期刊页`
+      : '均为摘要级（非开放获取或全文不可用）；需要更多细节时可 web_read 该文献的 DOI 落地页/期刊页'
+    return { articles, note }
+  } catch {
+    return { articles }
+  }
 }
 
 export async function europepmcSearch(args: { query: string; max?: number }) {
@@ -71,6 +115,7 @@ export async function europepmcSearch(args: { query: string; max?: number }) {
     citations: Number(r?.citedByCount || 0),
     openAccess: r?.isOpenAccess === 'Y' || r?.isOpenAccess === true,
   }))
+  if (!results.length) return { total: 0, results: [], note: emptySearchHint(query) }
   return { total: Number(j?.hitCount || 0), results, note: '含 pmcid 且 openAccess=true 的论文可用 europepmc_fulltext 读取正文' }
 }
 
