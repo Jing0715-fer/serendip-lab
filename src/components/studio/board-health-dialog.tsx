@@ -52,7 +52,7 @@ function scoreTone(score: number): string {
 
 export function BoardHealthDialog({ open, onOpenChange, onFocusNode }: Props) {
   const session = useStudio((s) => s.session);
-  const selectNode = useStudio((s) => s.selectNode);
+  const openInspector = useStudio((s) => s.openInspector);
   const loadSession = useStudio((s) => s.loadSession);
 
   const [loading, setLoading] = useState(false);
@@ -85,7 +85,7 @@ export function BoardHealthDialog({ open, onOpenChange, onFocusNode }: Props) {
   }, [open, session?.id, runCheck]);
 
   const jumpToNode = (nodeId: string) => {
-    selectNode(nodeId);
+    openInspector(nodeId);
     onFocusNode?.(nodeId);
     onOpenChange(false);
   };

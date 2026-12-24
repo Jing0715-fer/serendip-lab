@@ -16,7 +16,7 @@ import {
   type ConflictCluster,
   type DuplicateCitationGroup,
 } from '@/lib/dedup';
-import { computeSilentBoardPulse } from '@/lib/silent-audit';
+import { computeQuestionSwimlanes, computeSilentBoardPulse } from '@/lib/silent-audit';
 import { traceCausalChain } from '@/lib/causal-chain';
 import type { BoardLayoutMode } from '@/components/canvas/board-layout';
 import { resolveCitationMetaBatch, useCanvasBatch } from '@/hooks/use-canvas-batch';
@@ -104,23 +104,10 @@ export function CanvasTab() {
     [causalChainAnchorId, nodes, edges, causalChainDepth]
   );
 
-  const questionSwimlanes = useMemo<QuestionSwimlaneItem[]>(() => {
-    const qNodes = nodes.filter((n) => n.kind === 'question');
-    if (qNodes.length < 2) return [];
-    return qNodes.map((q) => {
-      const chain = traceCausalChain(q.id, nodes, edges, { maxDepth: 4 });
-      const conflictCount = chain
-        ? chain.chainEdges.filter((e) => e.relation === 'contradicts').length +
-          chain.chainNodes.filter((n) => n.status === 'contradicted').length
-        : 0;
-      return {
-        question: q,
-        chain,
-        count: chain ? chain.stats.totalNodes : 1,
-        conflictCount,
-      };
-    });
-  }, [nodes, edges]);
+  const questionSwimlanes = useMemo<QuestionSwimlaneItem[]>(
+    () => computeQuestionSwimlanes(nodes, edges, { maxDepth: 4 }),
+    [nodes, edges]
+  );
 
   const activeQuestionLane = useMemo(
     () => (activeQuestionId ? questionSwimlanes.find((l) => l.question.id === activeQuestionId) ?? null : null),

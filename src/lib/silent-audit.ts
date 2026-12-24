@@ -1,5 +1,40 @@
-// silent-audit.ts — 零 LLM、零网络开销的证据墙静默结构自检（驱动工具栏按需异常胶囊）
+// silent-audit.ts — 零 LLM、零网络开销的证据墙静默结构自检（驱动工具栏按需异常胶囊）与问题泳道冲突归属
+import { traceCausalChain, type CausalChainResult } from './causal-chain';
 import type { BoardEdge, BoardNode } from './types';
+
+export type QuestionSwimlaneSummary = {
+  question: BoardNode;
+  chain: CausalChainResult | null;
+  count: number;
+  conflictCount: number;
+};
+
+/**
+ * 计算核心问题泳道列表及其子图冲突信号计数（lane.conflictCount）：
+ * 仅当证据墙存在 >= 2 个核心问题节点时返回泳道。
+ */
+export function computeQuestionSwimlanes(
+  nodes: BoardNode[],
+  edges: BoardEdge[],
+  opts?: { maxDepth?: number }
+): QuestionSwimlaneSummary[] {
+  const qNodes = nodes.filter((n) => n.kind === 'question');
+  if (qNodes.length < 2) return [];
+  const maxDepth = opts?.maxDepth ?? 4;
+  return qNodes.map((q) => {
+    const chain = traceCausalChain(q.id, nodes, edges, { maxDepth });
+    const conflictCount = chain
+      ? chain.chainEdges.filter((e) => e.relation === 'contradicts').length +
+        chain.chainNodes.filter((n) => n.status === 'contradicted').length
+      : 0;
+    return {
+      question: q,
+      chain,
+      count: chain ? chain.stats.totalNodes : 1,
+      conflictCount,
+    };
+  });
+}
 
 export type SilentBoardPulse = {
   score: number;

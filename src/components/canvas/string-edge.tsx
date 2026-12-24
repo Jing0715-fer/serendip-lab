@@ -42,11 +42,10 @@ type Box = { x: number; y: number; w: number; h: number };
 type Pt = { x: number; y: number };
 
 function nodeBox(internal: ReturnType<typeof useInternalNode>): Box | null {
-  const node = internal?.node;
-  if (!node) return null;
-  const pos = node.internals.positionAbsolute;
-  const w = node.measured?.width ?? 224;
-  const h = node.measured?.height ?? 138;
+  if (!internal) return null;
+  const pos = internal.internals.positionAbsolute;
+  const w = internal.measured?.width ?? 224;
+  const h = internal.measured?.height ?? 138;
   return { x: pos.x, y: pos.y, w, h };
 }
 

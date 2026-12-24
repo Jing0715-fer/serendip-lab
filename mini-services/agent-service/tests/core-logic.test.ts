@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { decodeEntities, extractJson, oneLine, truncObs } from '../src/util'
 import { normalizeSourceRef } from '../src/source-registry'
+import * as dbFacade from '../src/db'
 import { computeBoardDigest, type BoardEdge, type BoardNode } from '../src/db'
 import {
   collectExistingRefs,
@@ -26,8 +27,16 @@ import {
 import {
   buildChimeraXScript,
   extractResidueSites,
+  parseResidueLabels,
 } from '../../../src/lib/chimerax-export'
-import { computeSilentBoardPulse } from '../../../src/lib/silent-audit'
+import {
+  computeQuestionSwimlanes,
+  computeSilentBoardPulse,
+} from '../../../src/lib/silent-audit'
+import {
+  briefFilename,
+  buildBriefHtml,
+} from '../../../src/lib/brief-html'
 import {
   findDuplicateCitations,
   selectBackboneSubgraph,
@@ -549,6 +558,40 @@ describe('chimerax-export .cxc generation & residue extraction', () => {
     expect(afScript).toContain('open Q8TDI8 from alphafold')
     expect(afScript).toContain('color bfactor palette alphafold')
   })
+
+  test('enforces residue false-positive filters, 16-site cap, and .cxc format without residues or linked PDB', () => {
+    const sites = extractResidueSites(
+      'KRAS G12V, Asp528Asn, 残基 615, ignore A10A H2O CO2 M13 T7 P2X S1P'
+    )
+    expect(sites.map((s) => s.label)).toEqual(['G12V', 'Asp528Asn', 'Res615'])
+    expect(parseResidueLabels(['G12V', 'D528N']).map((s) => s.resNum)).toEqual([12, 528])
+
+    const manyMutations = Array.from({ length: 24 }, (_, i) => `A${100 + i}G`).join(' ')
+    expect(extractResidueSites(manyMutations).length).toBe(16)
+
+    const noResPdb = buildChimeraXScript({
+      type: 'pdb',
+      id: '8abc',
+      label: 'PDB 8ABC',
+      title: 'Apo channel',
+      noteTitle: 'Apo state note',
+      linkedIds: ['EMD-10001'],
+    })
+    expect(noResPdb).toContain('# Target: PDB 8ABC')
+    expect(noResPdb).toContain('# Title: Apo channel')
+    expect(noResPdb).toContain('# Evidence Note: Apo state note')
+    expect(noResPdb).toContain('# Linked IDs: EMD-10001')
+    expect(noResPdb).toContain('open 8ABC')
+    expect(noResPdb).toContain('\nview\n')
+    expect(noResPdb).not.toContain('select :')
+
+    const standaloneEmdb = buildChimeraXScript({
+      type: 'emdb',
+      id: 'EMD-30001',
+    })
+    expect(standaloneEmdb).toContain('open emdb:30001')
+    expect(standaloneEmdb).not.toContain('show #2 cartoons')
+  })
 })
 
 describe('board-layout core question single-column spacing', () => {
@@ -627,5 +670,236 @@ describe('silent-audit zero-LLM board health pulse', () => {
     expect(pulse.missingSourceCount).toBe(1)
     expect(pulse.orphanCount).toBe(2)
     expect(pulse.topIssueHint).toContain('异常边')
+  })
+
+  test('respects empty board, <4 node orphan exemption, kind-scoped missingSource, and score<95 attention gate', () => {
+    const empty = computeSilentBoardPulse([], [])
+    expect(empty.score).toBe(100)
+    expect(empty.needsAttention).toBe(false)
+    expect(empty.totalIssues).toBe(0)
+
+    // < 4 nodes: disconnected nodes are not flagged as orphans; question/hypothesis/gap without sourceRef are exempt
+    const smallBoard = [
+      makeNode({ id: 'q1', kind: 'question', sourceRef: '', sourceUrl: '' }),
+      makeNode({ id: 'h1', kind: 'hypothesis', sourceRef: '', sourceUrl: '' }),
+      makeNode({ id: 'g1', kind: 'gap', sourceRef: '', sourceUrl: '' }),
+    ]
+    const smallPulse = computeSilentBoardPulse(smallBoard, [])
+    expect(smallPulse.orphanCount).toBe(0)
+    expect(smallPulse.missingSourceCount).toBe(0)
+    expect(smallPulse.score).toBe(100)
+    expect(smallPulse.needsAttention).toBe(false)
+
+    // Single orphan on 4-node board -> penalty 2, score 98 -> still stays quiet (score >= 95)
+    const mildNodes = [
+      makeNode({ id: 'q1', kind: 'question' }),
+      makeNode({ id: 'h1', kind: 'hypothesis' }),
+      makeNode({ id: 'e1', kind: 'evidence', sourceRef: 'PMID:38123456' }),
+      makeNode({ id: 'o1', kind: 'insight' }),
+    ]
+    const mildPulse = computeSilentBoardPulse(mildNodes, [
+      makeEdge('ed1', 'h1', 'q1', 'answers'),
+      makeEdge('ed2', 'e1', 'h1', 'supports'),
+    ])
+    expect(mildPulse.orphanCount).toBe(1)
+    expect(mildPulse.score).toBe(98)
+    expect(mildPulse.needsAttention).toBe(false)
+
+    // Self-loop edge + missing source evidence pushes score below 95 -> triggers attention capsule
+    const badNodes = [
+      ...mildNodes,
+      makeNode({ id: 'e2', kind: 'evidence', sourceRef: '', sourceUrl: '' }),
+    ]
+    const badPulse = computeSilentBoardPulse(badNodes, [
+      makeEdge('ed1', 'h1', 'q1', 'answers'),
+      makeEdge('ed2', 'e1', 'h1', 'supports'),
+      makeEdge('ed-self', 'e2', 'e2', 'relates'),
+    ])
+    expect(badPulse.invalidEdgeCount).toBe(1)
+    expect(badPulse.missingSourceCount).toBe(1)
+    expect(badPulse.score).toBeLessThan(95)
+    expect(badPulse.needsAttention).toBe(true)
+  })
+
+  test('computeQuestionSwimlanes attributes lane.conflictCount accurately per question subgraph', () => {
+    const q1 = makeNode({ id: 'q1', kind: 'question', title: 'Gating mechanism?' })
+    const q2 = makeNode({ id: 'q2', kind: 'question', title: 'Subunit stoichiometry?' })
+    const h1 = makeNode({ id: 'h1', kind: 'hypothesis', title: 'Lipid-gated', status: 'contradicted' })
+    const e1 = makeNode({ id: 'e1', kind: 'evidence', title: 'Refuting patch data' })
+    const h2 = makeNode({ id: 'h2', kind: 'hypothesis', title: 'Homodimer model', status: 'strong' })
+    const e2 = makeNode({ id: 'e2', kind: 'evidence', title: 'Cryo-EM dimer density', status: 'strong' })
+
+    // Single question returns empty swimlanes
+    expect(computeQuestionSwimlanes([q1, h1], [makeEdge('e0', 'h1', 'q1', 'answers')])).toEqual([])
+
+    const lanes = computeQuestionSwimlanes(
+      [q1, q2, h1, e1, h2, e2],
+      [
+        makeEdge('ed1', 'h1', 'q1', 'answers'),
+        makeEdge('ed2', 'e1', 'h1', 'contradicts'),
+        makeEdge('ed3', 'h2', 'q2', 'answers'),
+        makeEdge('ed4', 'e2', 'h2', 'supports'),
+      ]
+    )
+    expect(lanes.length).toBe(2)
+
+    const lane1 = lanes.find((l) => l.question.id === 'q1')!
+    const lane2 = lanes.find((l) => l.question.id === 'q2')!
+    expect(lane1.count).toBe(3)
+    // 1 contradicts edge + 1 contradicted node status = 2 conflict signals
+    expect(lane1.conflictCount).toBe(2)
+    expect(lane2.count).toBe(3)
+    expect(lane2.conflictCount).toBe(0)
+  })
+})
+
+describe('brief-html single-card / focused export regression', () => {
+  test('briefFilename sanitizes title and buildBriefHtml renders title & body without arg-order swap', () => {
+    expect(briefFilename('专题简报-TMC1/D528N:分析')).toBe('Serendip简报-专题简报-TMC1-D528N-分析.html')
+
+    const html = buildBriefHtml({
+      session: {
+        id: 'sess-brief',
+        title: '专题简报：TMC1 门控假说',
+        phase: 'done',
+        status: 'done',
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_000_000,
+        ready: true,
+        budget: { maxSteps: 40, maxMinutes: 15 },
+      },
+      narrative: '## 核心结论\nTMC1 孔道依赖脂质张力打开 (PMID:38123456)。',
+      questions: [],
+      nodes: [
+        makeNode({
+          id: 'h1',
+          kind: 'hypothesis',
+          title: 'TMC1 门控假说',
+          content: '膜张力拉动跨膜螺旋打开离子孔道。',
+          sourceRef: 'PMID:38123456',
+          status: 'strong',
+        }) as any,
+      ],
+      edges: [],
+    })
+    expect(html).toContain('<!DOCTYPE html>')
+    expect(html).toContain('<title>专题简报：TMC1 门控假说 · Serendip Lab 调查简报</title>')
+    expect(html).toContain('TMC1 孔道依赖脂质张力打开')
+    expect(html).toContain('https://pubmed.ncbi.nlm.nih.gov/38123456/')
+  })
+})
+
+describe('db.ts 5-module facade contracts (f6a3b89 regression)', () => {
+  test('re-exports complete API surface from all 5 domain submodules', () => {
+    const requiredFunctions = [
+      // connection
+      'defaultMeta', 'defaultBudget', 'touchSession', 'insertMessage', 'listMessages', 'insertActivity', 'listActivity',
+      // sessions
+      'createSession', 'getSessionRow', 'updateSessionFields', 'computeBoardDigest', 'getNarrativeSnapshot',
+      'saveNarrativeSnapshot', 'getMeta', 'saveMeta', 'getBudget', 'saveBudget', 'getPlan', 'savePlan',
+      'getDirections', 'saveDirections', 'updateExperimentMatrixRow', 'mapSessionFull', 'listSessionSummaries',
+      'deleteSession', 'computeStats', 'importSessionSnapshot',
+      // board
+      'insertNode', 'listNodes', 'findNodeByTitle', 'updateNode', 'deleteNode', 'updateNodeContent',
+      'setNodePositions', 'insertEdge', 'insertEdgesBatch', 'listEdges', 'deleteEdge', 'replaceQuestions',
+      'listQuestions', 'mergeNodes', 'mergeNodeGroups', 'batchUpdateNodes',
+      // artifacts-cache
+      'saveToolArtifact', 'getToolArtifact', 'upsertVerifiedSource', 'findVerifiedSource', 'countVerifiedSources',
+      'getToolCache', 'saveToolCache',
+      // global-index
+      'searchCrossSessionNodes', 'importNodesFromSessions', 'buildGlobalEntityIndex',
+    ] as const
+
+    for (const fnName of requiredFunctions) {
+      expect(typeof (dbFacade as Record<string, unknown>)[fnName]).toBe('function')
+    }
+    expect(dbFacade.db).toBeDefined()
+    expect(Array.isArray(dbFacade.NODE_KINDS)).toBe(true)
+    expect(Array.isArray(dbFacade.EDGE_RELATIONS)).toBe(true)
+    expect(Array.isArray(dbFacade.EXPERIMENT_VERIFY_STATUSES)).toBe(true)
+  })
+
+  test('deleteNode cascades connected edges while keeping unrelated edges and logs activity', () => {
+    const session = dbFacade.createSession('db-facade-delete-node')
+    try {
+      const a = dbFacade.insertNode(session.id, { kind: 'evidence', title: 'Node A', content: 'A body' })
+      const b = dbFacade.insertNode(session.id, { kind: 'hypothesis', title: 'Node B', content: 'B body' })
+      const c = dbFacade.insertNode(session.id, { kind: 'question', title: 'Node C', content: 'C body' })
+
+      dbFacade.insertEdge(session.id, a.id, b.id, 'supports')
+      dbFacade.insertEdge(session.id, c.id, a.id, 'relates')
+      dbFacade.insertEdge(session.id, b.id, c.id, 'answers')
+
+      expect(dbFacade.listEdges(session.id).length).toBe(3)
+
+      const deleted = dbFacade.deleteNode(session.id, a.id)
+      expect(deleted).toBe(true)
+      expect(dbFacade.deleteNode(session.id, 'non-existent-id')).toBe(false)
+
+      const remainingNodes = dbFacade.listNodes(session.id)
+      expect(remainingNodes.map((n) => n.id).sort()).toEqual([b.id, c.id].sort())
+
+      const remainingEdges = dbFacade.listEdges(session.id)
+      expect(remainingEdges.length).toBe(1)
+      expect(remainingEdges[0].source).toBe(b.id)
+      expect(remainingEdges[0].target).toBe(c.id)
+
+      const activities = dbFacade.listActivity(session.id)
+      expect(activities.some((act) => act.summary.includes('Node A'))).toBe(true)
+    } finally {
+      dbFacade.deleteSession(session.id)
+    }
+  })
+
+  test('saveToolCache/getToolCache and upsertVerifiedSource/findVerifiedSource overwrite idempotently', () => {
+    const session = dbFacade.createSession('db-facade-cache-sources')
+    try {
+      const cacheKey = 'pubmed_search:{"q":"TMC1"}'
+      expect(dbFacade.getToolCache(session.id, cacheKey)).toBeUndefined()
+
+      dbFacade.saveToolCache(session.id, cacheKey, 'pubmed_search', { ok: true, results: [{ pmid: '1' }] })
+      expect(dbFacade.getToolCache(session.id, cacheKey)).toEqual({ ok: true, results: [{ pmid: '1' }] })
+
+      // Overwrite same cache key idempotently
+      dbFacade.saveToolCache(session.id, cacheKey, 'pubmed_search', { ok: true, results: [{ pmid: '1' }, { pmid: '2' }] })
+      expect(dbFacade.getToolCache(session.id, cacheKey)).toEqual({ ok: true, results: [{ pmid: '1' }, { pmid: '2' }] })
+
+      // Upsert verified source, preserve non-empty metadata on empty update, overwrite on non-empty update
+      expect(dbFacade.findVerifiedSource(session.id, 'PMID:38123456')).toBeNull()
+      dbFacade.upsertVerifiedSource(session.id, {
+        refKey: 'PMID:38123456',
+        kind: 'pmid',
+        title: 'Original Paper Title',
+        url: 'https://pubmed.ncbi.nlm.nih.gov/38123456/',
+        tool: 'pubmed_search',
+      })
+      expect(dbFacade.countVerifiedSources(session.id)).toBe(1)
+
+      dbFacade.upsertVerifiedSource(session.id, {
+        refKey: 'PMID:38123456',
+        kind: 'pmid',
+        title: '',
+        url: '',
+        tool: 'pubmed_fetch',
+      })
+      const afterEmpty = dbFacade.findVerifiedSource(session.id, 'PMID:38123456')!
+      expect(afterEmpty.title).toBe('Original Paper Title')
+      expect(afterEmpty.url).toBe('https://pubmed.ncbi.nlm.nih.gov/38123456/')
+      expect(dbFacade.countVerifiedSources(session.id)).toBe(1)
+
+      dbFacade.upsertVerifiedSource(session.id, {
+        refKey: 'PMID:38123456',
+        kind: 'pmid',
+        title: 'Updated Paper Title',
+        url: 'https://pubmed.ncbi.nlm.nih.gov/38123456/?v=2',
+        tool: 'pubmed_fetch',
+      })
+      const afterOverwrite = dbFacade.findVerifiedSource(session.id, 'PMID:38123456')!
+      expect(afterOverwrite.title).toBe('Updated Paper Title')
+      expect(afterOverwrite.url).toBe('https://pubmed.ncbi.nlm.nih.gov/38123456/?v=2')
+      expect(dbFacade.countVerifiedSources(session.id)).toBe(1)
+    } finally {
+      dbFacade.deleteSession(session.id)
+    }
   })
 })

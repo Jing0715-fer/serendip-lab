@@ -593,7 +593,7 @@ export function EvidenceBoard({
 
   // 拖拽松手后自动推开碰撞卡片，确保画布始终零重叠（通过 ref 稳定回调引用，避免拖拽每帧重建）
   const handleNodeDragStop = useCallback(
-    (_: React.MouseEvent, draggedNode: EvidenceFlowNode) => {
+    (_: unknown, draggedNode: EvidenceFlowNode) => {
       const raw = flowNodesRef.current.map((n) => ({ id: n.id, x: n.position.x, y: n.position.y }));
       const resolved = resolveCollisions(raw, draggedNode.id);
       const posMap = new Map(resolved.map((p) => [p.id, p]));

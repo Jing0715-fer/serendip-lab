@@ -299,7 +299,7 @@ export function extractBiomedicalSignals(text: string): {
 
   const metricRegexes = [
     /\b(?:IC50|EC50|Ki|Kd|Km|T1\/2)\s*[=≈<>≤≥:]\s*\d+(?:\.\d+)?\s*(?:pM|nM|uM|µM|mM|mN\/m|pA|nA|pS)\b/gi,
-    /\b\d+(?:\.\d+)?\s*(?:Å|Angstrom|angstroms|mN\/m|pS)\b/gi,
+    /\b\d+(?:\.\d+)?\s*(?:Å|(?:Angstroms?|mN\/m|pS)\b)/gi,
     /\b[pP]\s*[<≤=]\s*0?\.\d+(?:e-?\d+)?\b/g,
     /\bR\^?2\s*[=≈]\s*0?\.\d+\b/gi,
     /\b(?:fold[- ]?change|FC)\s*[=≈<>:]\s*\d+(?:\.\d+)?x?\b/gi,

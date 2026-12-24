@@ -153,7 +153,7 @@ export type Stats = Budget & {
 export type ActivityEvent = {
   id: number
   ts: number
-  type: 'thought' | 'tool_call' | 'tool_result' | 'phase' | 'notice'
+  type: 'thought' | 'tool_call' | 'tool_result' | 'phase' | 'notice' | 'evidence'
   tool?: string
   summary: string
   ok?: boolean

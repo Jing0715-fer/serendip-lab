@@ -213,7 +213,7 @@ export function ChatPanel() {
     !awaiting &&
     session?.phase === 'done' &&
     (Boolean(stats && stats.maxSteps > 0 && stats.stepsUsed >= stats.maxSteps) || lastNotice.includes('预算已用尽'));
-  const showResearchCTA = ready && !working && !awaiting && !isBudgetExhausted && session && (session.phase === 'interview' || session.phase === 'done' || session.phase === 'idle');
+  const showResearchCTA = ready && !working && !awaiting && !isBudgetExhausted && session && (session.phase === 'interview' || session.phase === 'done');
   const empty = messages.filter((m) => m.role !== 'system').length === 0;
 
   useEffect(() => {

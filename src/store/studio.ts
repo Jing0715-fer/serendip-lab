@@ -85,7 +85,7 @@ type StudioState = {
   refreshSessions: () => Promise<void>;
   loadSession: (id: string) => Promise<void>;
   createSession: (opts?: { demo?: boolean }) => Promise<void>;
-  importSession: (snapshot: unknown) => Promise<void>;
+  importSession: (snapshot: unknown) => Promise<SessionFull>;
   deleteSession: (id: string) => Promise<void>;
   sendChat: (text: string) => Promise<void>;
   startResearch: (opts: { focus?: string; maxSteps: number; maxMinutes: number }) => Promise<void>;
@@ -242,8 +242,8 @@ function reconcileEdges(prev: BoardEdge[], next: BoardEdge[]): BoardEdge[] {
 }
 
 function ingestState(
-  s: Pick<StudioState, 'nodes' | 'edges' | 'narrative' | 'questions' | 'plan' | 'stats' | 'session'>,
-  st: { nodes?: BoardNode[]; edges?: BoardEdge[]; narrative?: string; questions?: ResearchQuestion[]; plan?: Plan | null; stats?: Stats; phase?: SessionPhase; status?: AgentStatus }
+  s: Pick<StudioState, 'nodes' | 'edges' | 'narrative' | 'narrativeSnapshot' | 'questions' | 'plan' | 'stats' | 'session'>,
+  st: { nodes?: BoardNode[]; edges?: BoardEdge[]; narrative?: string; narrativeSnapshot?: NarrativeSnapshot | null; questions?: ResearchQuestion[]; plan?: Plan | null; stats?: Stats; phase?: SessionPhase; status?: AgentStatus }
 ): Record<string, unknown> {
   const prevIds = new Set(s.nodes.map((n) => n.id));
   const newNodes = st.nodes ? reconcileNodes(s.nodes, st.nodes) : s.nodes;
@@ -369,6 +369,7 @@ export const useStudio = create<StudioState>((set, get) => ({
     const r = await agentApi.importSession(snapshot);
     await get().refreshSessions();
     await get().loadSession(r.session.id);
+    return r.session;
   },
 
   deleteSession: async (id) => {
@@ -447,11 +448,12 @@ export const useStudio = create<StudioState>((set, get) => ({
   control: async (action) => {
     const s = get();
     if (!s.session) return;
-    await agentApi.control(s.session.id, action);
+    const sid = s.session.id;
+    await agentApi.control(sid, action);
     // phase/status 变化经 SSE phase 事件到达；1.2s 后兜底刷新
     setTimeout(() => {
       const cur = useStudio.getState();
-      if (cur.session?.id === s.session.id) void cur.loadSession(cur.session.id);
+      if (cur.session?.id === sid) void cur.loadSession(sid);
     }, 1200);
   },
 
