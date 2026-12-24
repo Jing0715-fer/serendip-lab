@@ -2,13 +2,22 @@
 import {
   createSession, getSessionRow, mapSessionFull, listSessionSummaries, deleteSession,
   updateSessionFields, listMessages, listNodes, listEdges, listQuestions, getPlan,
-  listActivity, insertNode, insertMessage, setNodePositions, updateNode, getBudget,
-  computeStats, touchSession, getDirections, NODE_KINDS,
+  listActivity, insertNode, insertEdge, insertEdgesBatch, deleteEdge, insertMessage, insertActivity,
+  setNodePositions, updateNode, deleteNode, batchUpdateNodes, getBudget, saveBudget,
+  computeStats, touchSession, getDirections, updateExperimentMatrixRow, importSessionSnapshot,
+  mergeNodes, mergeNodeGroups, searchCrossSessionNodes, importNodesFromSessions, buildGlobalEntityIndex,
+  getNarrativeSnapshot,
+  NODE_KINDS, EDGE_RELATIONS, EXPERIMENT_VERIFY_STATUSES,
+  type GlobalEntityCategory,
 } from './src/db'
 import { broadcast, makeSseResponse } from './src/emitter'
 import { AgentRuntime, stateSnapshot } from './src/runtime'
 import { seedDemoSession } from './src/seed'
 import { generateDirections, directionsRunning } from './src/directions'
+import { refreshNarrativeOnly, narrativeRefreshing } from './src/narrative-refresh'
+import { scanRecentLiterature } from './src/literature-watch'
+import { runBoardHealthCheck, applyBoardHealthFixes } from './src/board-health'
+import { parseLocalFileToCandidates } from './src/local-import'
 import { sleep, clamp } from './src/util'
 import {
   PROVIDER_CATALOG,
@@ -18,8 +27,9 @@ import {
   type LlmSettings,
 } from './src/llm-config'
 import { testLlmConnection, listRemoteModels } from './src/llm'
+import { testWebSearchConnection } from './src/tools'
 
-const PORT = 3002
+const PORT = Number(process.env.AGENT_PORT || 3002)
 const VERSION = '1.0.0'
 const startedAt = Date.now()
 
@@ -60,6 +70,7 @@ function sessionFullPayload(id: string) {
     nodes: listNodes(id),
     edges: listEdges(id),
     narrative: row.narrative || '',
+    narrativeSnapshot: getNarrativeSnapshot(id),
     questions: listQuestions(id),
     plan: getPlan(id),
     directions: getDirections(id),
@@ -225,6 +236,29 @@ const server = Bun.serve({
           }
           patch.thinking = th as LlmSettings['thinking']
         }
+        if (body.faceModels && typeof body.faceModels === 'object') {
+          const fm: Partial<Record<'interviewer' | 'planner' | 'investigator' | 'synthesizer', string>> = {}
+          for (const face of ['interviewer', 'planner', 'investigator', 'synthesizer'] as const) {
+            if (typeof body.faceModels[face] === 'string') fm[face] = body.faceModels[face].trim()
+          }
+          patch.faceModels = fm
+        }
+        if (body.webSearch && typeof body.webSearch === 'object') {
+          const curWs = getLlmSettings().webSearch
+          const ws = { ...curWs }
+          if (['auto', 'tavily', 'brave', 'zai'].includes(String(body.webSearch.provider))) {
+            ws.provider = body.webSearch.provider
+          }
+          if (typeof body.webSearch.tavilyApiKey === 'string' && body.webSearch.tavilyApiKey.trim()) {
+            ws.tavilyApiKey = body.webSearch.tavilyApiKey.trim()
+          }
+          if (body.webSearch.clearTavilyApiKey === true) ws.tavilyApiKey = ''
+          if (typeof body.webSearch.braveApiKey === 'string' && body.webSearch.braveApiKey.trim()) {
+            ws.braveApiKey = body.webSearch.braveApiKey.trim()
+          }
+          if (body.webSearch.clearBraveApiKey === true) ws.braveApiKey = ''
+          patch.webSearch = ws
+        }
         const saved = saveLlmSettings(patch)
         return json({ ok: true, settings: maskedSettings(saved) })
       }
@@ -233,6 +267,11 @@ const server = Bun.serve({
 
     if (path === '/api/agent/llm-config/test' && method === 'POST') {
       const result = await testLlmConnection()
+      return json(result)
+    }
+
+    if (path === '/api/agent/llm-config/test-web-search' && method === 'POST') {
+      const result = await testWebSearchConnection()
       return json(result)
     }
 
@@ -277,6 +316,193 @@ const server = Bun.serve({
       return errJson('method not allowed', 405)
     }
 
+    // --- /api/agent/sessions/import（P2：导入案件 JSON 快照） ---
+    if (path === '/api/agent/sessions/import' && method === 'POST') {
+      const body = await readBody(request)
+      if (!body || typeof body !== 'object') return errJson('无效的案件快照 JSON', 400)
+      const imported = importSessionSnapshot(body)
+      console.log(`[import] session imported: ${imported.id} (${imported.title})`)
+      return json({
+        session: mapSessionFull(imported),
+        nodes: listNodes(imported.id),
+        edges: listEdges(imported.id),
+        questions: listQuestions(imported.id),
+        narrative: imported.narrative,
+      })
+    }
+
+    // --- /api/agent/knowledge/search（跨会话证据库搜索） ---
+    if (path === '/api/agent/knowledge/search' && method === 'GET') {
+      const q = url.searchParams.get('q') || ''
+      const excludeSessionId = url.searchParams.get('excludeSessionId') || undefined
+      const starredOnly = url.searchParams.get('starred') === '1' || url.searchParams.get('starred') === 'true'
+      const minConfRaw = url.searchParams.get('minConfidence')
+      const minConfidence = minConfRaw ? Number(minConfRaw) : undefined
+      const kind = url.searchParams.get('kind') || undefined
+      const limitRaw = url.searchParams.get('limit')
+      const limit = limitRaw ? Number(limitRaw) : 40
+      const items = searchCrossSessionNodes({
+        excludeSessionId,
+        query: q,
+        starredOnly,
+        minConfidence: Number.isFinite(minConfidence) ? minConfidence : undefined,
+        kind,
+        limit,
+      })
+      return json({ items })
+    }
+
+    // --- /api/agent/knowledge/index（跨案卷全局实体与文献聚合索引） ---
+    if (path === '/api/agent/knowledge/index' && method === 'GET') {
+      const q = url.searchParams.get('q') || ''
+      const catRaw = url.searchParams.get('category') || ''
+      const validCats: GlobalEntityCategory[] = ['structure', 'protein', 'literature', 'clinical']
+      const category = validCats.includes(catRaw as GlobalEntityCategory)
+        ? (catRaw as GlobalEntityCategory)
+        : undefined
+      const multiSessionOnly =
+        url.searchParams.get('multiSessionOnly') === '1' ||
+        url.searchParams.get('multiSessionOnly') === 'true'
+      const limitRaw = url.searchParams.get('limit')
+      const limit = limitRaw ? Number(limitRaw) : 200
+      const result = buildGlobalEntityIndex({
+        query: q,
+        category,
+        multiSessionOnly,
+        limit,
+      })
+      return json(result)
+    }
+
+    // --- /api/agent/sessions/:id/narrative/refresh（仅刷新案情综述，不重跑检索） ---
+    const narrativeRefreshMatch = path.match(/^\/api\/agent\/sessions\/([^/]+)\/narrative\/refresh$/)
+    if (narrativeRefreshMatch && method === 'POST') {
+      const id = narrativeRefreshMatch[1]
+      const row = getSessionRow(id)
+      if (!row) return errJson('session not found', 404)
+      if (row.status === 'running' || row.status === 'thinking') {
+        return errJson('Agent 正在运行中，请先等待本轮完成或暂停后再刷新报告', 409)
+      }
+      if (narrativeRefreshing(id)) {
+        return errJson('报告正在刷新中，请稍候', 409)
+      }
+      try {
+        const result = await refreshNarrativeOnly(id)
+        return json({ ok: true, ...result })
+      } catch (e) {
+        return errJson(e instanceof Error ? e.message : String(e), 400)
+      }
+    }
+
+    // --- /api/agent/sessions/:id/watch（案卷一键追新：近 N 天 PubMed + bioRxiv 增量文献扫描） ---
+    const watchMatch = path.match(/^\/api\/agent\/sessions\/([^/]+)\/watch$/)
+    if (watchMatch && method === 'POST') {
+      const id = watchMatch[1]
+      const row = getSessionRow(id)
+      if (!row) return errJson('session not found', 404)
+      const body = await readBody(request)
+      try {
+        const result = await scanRecentLiterature(id, {
+          query: typeof body.query === 'string' ? body.query : undefined,
+          days: typeof body.days === 'number' ? body.days : undefined,
+          maxPerSource: typeof body.maxPerSource === 'number' ? body.maxPerSource : undefined,
+          includePubmed: typeof body.includePubmed === 'boolean' ? body.includePubmed : undefined,
+          includeBiorxiv: typeof body.includeBiorxiv === 'boolean' ? body.includeBiorxiv : undefined,
+        })
+        return json(result)
+      } catch (e) {
+        return errJson(e instanceof Error ? e.message : String(e), 500)
+      }
+    }
+
+    // --- /api/agent/sessions/:id/health-check（证据墙一键体检） ---
+    const healthCheckMatch = path.match(/^\/api\/agent\/sessions\/([^/]+)\/health-check$/)
+    if (healthCheckMatch && method === 'POST') {
+      const id = healthCheckMatch[1]
+      const row = getSessionRow(id)
+      if (!row) return errJson('session not found', 404)
+      const body = await readBody(request)
+      try {
+        const report = await runBoardHealthCheck(id, {
+          checkRemote: typeof body.checkRemote === 'boolean' ? body.checkRemote : true,
+        })
+        return json(report)
+      } catch (e) {
+        return errJson(e instanceof Error ? e.message : String(e), 500)
+      }
+    }
+
+    // --- /api/agent/sessions/:id/health-fix（证据墙一键修复） ---
+    const healthFixMatch = path.match(/^\/api\/agent\/sessions\/([^/]+)\/health-fix$/)
+    if (healthFixMatch && method === 'POST') {
+      const id = healthFixMatch[1]
+      const row = getSessionRow(id)
+      if (!row) return errJson('session not found', 404)
+      const body = await readBody(request)
+      const result = applyBoardHealthFixes(id, {
+        enrichments: Array.isArray(body.enrichments) ? body.enrichments : undefined,
+        markRetractedNodeIds: Array.isArray(body.markRetractedNodeIds) ? body.markRetractedNodeIds : undefined,
+        removeEdgeIds: Array.isArray(body.removeEdgeIds) ? body.removeEdgeIds : undefined,
+      })
+      for (const node of result.updatedNodes) {
+        broadcast(id, 'node_updated', { node })
+      }
+      for (const edgeId of result.removedEdgeIds) {
+        broadcast(id, 'edge_deleted', { id: edgeId })
+      }
+      if (result.updatedNodes.length > 0 || result.removedEdgeIds.length > 0) {
+        touchSession(id)
+      }
+      return json({
+        ok: true,
+        updatedCount: result.updatedNodes.length,
+        removedEdgeCount: result.removedEdgeIds.length,
+        updatedNodes: result.updatedNodes,
+        removedEdgeIds: result.removedEdgeIds,
+      })
+    }
+
+    // --- /api/agent/sessions/:id/local-import/parse（本地 PDF / CSV / TSV 实验数据解析） ---
+    const localImportMatch = path.match(/^\/api\/agent\/sessions\/([^/]+)\/local-import\/parse$/)
+    if (localImportMatch && method === 'POST') {
+      const id = localImportMatch[1]
+      const row = getSessionRow(id)
+      if (!row) return errJson('session not found', 404)
+      try {
+        const ct = (request.headers.get('content-type') || '').toLowerCase()
+        if (ct.includes('multipart/form-data')) {
+          const form = await request.formData()
+          const file = form.get('file')
+          if (!file || !(file instanceof File)) return errJson('缺少上传文件 (file)', 400)
+          const useLlmRaw = form.get('useLlm')
+          const useLlm = useLlmRaw == null ? true : String(useLlmRaw) !== 'false' && String(useLlmRaw) !== '0'
+          const maxCardsRaw = Number(form.get('maxCards') || 6)
+          const bytes = new Uint8Array(await file.arrayBuffer())
+          const parsed = await parseLocalFileToCandidates(id, {
+            filename: file.name,
+            bytes,
+            useLlm,
+            maxCards: Number.isFinite(maxCardsRaw) ? maxCardsRaw : 6,
+          })
+          return json(parsed)
+        }
+        const body = await readBody(request)
+        const filename = String(body.filename || 'upload.txt')
+        const bytes = typeof body.contentBase64 === 'string'
+          ? new Uint8Array(Buffer.from(body.contentBase64, 'base64'))
+          : new Uint8Array(Buffer.from(String(body.textContent || ''), 'utf8'))
+        const parsed = await parseLocalFileToCandidates(id, {
+          filename,
+          bytes,
+          useLlm: typeof body.useLlm === 'boolean' ? body.useLlm : true,
+          maxCards: typeof body.maxCards === 'number' ? body.maxCards : 6,
+        })
+        return json(parsed)
+      } catch (e) {
+        return errJson(e instanceof Error ? e.message : String(e), 400)
+      }
+    }
+
     // --- /api/agent/sessions/:id/stream（SSE） ---
     const streamMatch = path.match(/^\/api\/agent\/sessions\/([^/]+)\/stream$/)
     if (streamMatch && method === 'GET') {
@@ -287,7 +513,7 @@ const server = Bun.serve({
     }
 
     // --- /api/agent/sessions/:id 子操作 ---
-    const subMatch = path.match(/^\/api\/agent\/sessions\/([^/]+)(?:\/(chat|research|control|notes|layout|star|directions))?$/)
+    const subMatch = path.match(/^\/api\/agent\/sessions\/([^/]+)(?:\/(chat|research|control|notes|layout|star|directions|merge|merge-batch|extend|edges|import-nodes))?$/)
     if (subMatch) {
       const id = subMatch[1]
       const action = subMatch[2]
@@ -332,6 +558,36 @@ const server = Bun.serve({
         if (method === 'GET') {
           return json({ directions: getDirections(id), running: directionsRunning(id) })
         }
+        if (method === 'PATCH') {
+          const body = await readBody(request)
+          const directionIndex = Number(body.directionIndex)
+          const rowIndex = Number(body.rowIndex)
+          if (!Number.isInteger(directionIndex) || directionIndex < 0 || !Number.isInteger(rowIndex) || rowIndex < 0) {
+            return errJson('invalid directionIndex or rowIndex', 400)
+          }
+          const verifyStatus = typeof body.verifyStatus === 'string' && EXPERIMENT_VERIFY_STATUSES.includes(body.verifyStatus as any)
+            ? (body.verifyStatus as (typeof EXPERIMENT_VERIFY_STATUSES)[number])
+            : undefined
+          const resultNote = typeof body.resultNote === 'string' ? body.resultNote : undefined
+          const linkedNodeId = body.linkedNodeId === null
+            ? null
+            : typeof body.linkedNodeId === 'string'
+              ? body.linkedNodeId
+              : undefined
+          const fallbackRows = Array.isArray(body.fallbackRows) ? body.fallbackRows : undefined
+          const updated = updateExperimentMatrixRow(
+            id,
+            directionIndex,
+            rowIndex,
+            { verifyStatus, resultNote, linkedNodeId },
+            fallbackRows
+          )
+          if (!updated) return errJson('direction or experiment row not found', 404)
+          touchSession(id)
+          broadcast(id, 'directions', updated)
+          broadcast(id, 'state', stateSnapshot(id))
+          return json({ ok: true, directions: updated })
+        }
         return errJson('method not allowed', 405)
       }
 
@@ -347,24 +603,149 @@ const server = Bun.serve({
         const title = String(body.title || '').trim()
         if (!title) return errJson('缺少 title', 400)
         const content = String(body.content || '').trim()
+        const detail = typeof body.detail === 'string' && body.detail.trim() ? body.detail.trim() : null
+        const sourceRef = typeof body.sourceRef === 'string' && body.sourceRef.trim() ? body.sourceRef.trim() : null
+        const confidence = typeof body.confidence === 'number' && Number.isFinite(body.confidence) ? clamp(body.confidence, 0, 1) : null
+        const status = ['new', 'strong', 'weak', 'contradicted'].includes(String(body.status)) ? body.status : 'new'
         const node = insertNode(id, {
           kind: kind as any,
           title,
           content,
+          detail,
+          sourceRef,
           sourceUrl: body.sourceUrl ? String(body.sourceUrl) : null,
+          confidence,
+          status,
           tags: Array.isArray(body.tags) ? body.tags.map(String) : [],
           pinnedBy: 'user',
         })
+        // 可选：新建卡片时同步建立一条关系边
+        let createdEdge = null
+        if (typeof body.linkToNodeId === 'string' && body.linkToNodeId.trim()) {
+          const targetId = body.linkToNodeId.trim()
+          const rel = EDGE_RELATIONS.includes(body.linkRelation) ? body.linkRelation : 'relates'
+          if (targetId !== node.id && listNodes(id).some((n) => n.id === targetId)) {
+            createdEdge = insertEdge(id, node.id, targetId, rel, typeof body.linkLabel === 'string' ? body.linkLabel.trim() || null : null)
+          }
+        }
         // 同步写入 steer 消息供 Agent 后续读取
+        const refNote = sourceRef ? ` [${sourceRef}]` : ''
         const msg = insertMessage(id, {
           role: 'user',
           kind: 'steer',
-          content: `【用户手动添加线索】${title}: ${content}`,
+          content: `【用户添加一手线索】${title}${refNote}: ${content}`,
         })
         broadcast(id, 'message', msg)
         broadcast(id, 'state', stateSnapshot(id))
         console.log(`[notes] user note added: ${node.id} (${kind})`)
-        return json({ node })
+        return json({ node, edge: createdEdge })
+      }
+
+      if (action === 'merge' && method === 'POST') {
+        const body = await readBody(request)
+        const nodeIds = Array.isArray(body.nodeIds) ? body.nodeIds.map(String) : []
+        const primaryId = typeof body.primaryId === 'string' && body.primaryId ? body.primaryId : undefined
+        if (nodeIds.length < 2) return errJson('至少需要 2 个节点才能合并', 400)
+        const result = mergeNodes(id, nodeIds, primaryId)
+        if (!result) return errJson('未找到足够的有效节点进行合并', 404)
+        broadcast(id, 'state', stateSnapshot(id))
+        console.log(`[merge] merged ${nodeIds.length} nodes into ${result.mergedNode.id}`)
+        return json({ ok: true, ...result })
+      }
+
+      if (action === 'merge-batch' && method === 'POST') {
+        const body = await readBody(request)
+        const groups = Array.isArray(body.groups) ? body.groups : []
+        if (!groups.length) return errJson('缺少可合并的分组', 400)
+        const result = mergeNodeGroups(id, groups)
+        broadcast(id, 'state', stateSnapshot(id))
+        console.log(`[merge-batch] session=${id} groups=${result.mergedGroups} removed=${result.totalRemoved}`)
+        return json({ ok: true, ...result })
+      }
+
+      if (action === 'extend' && method === 'POST') {
+        const body = await readBody(request)
+        const addSteps = clamp(Math.round(Number(body.addSteps) || 20), 5, 120)
+        const addMinutes = clamp(Math.round(Number(body.addMinutes) || 10), 2, 120)
+        const focus = body.focus ? String(body.focus).trim().slice(0, 1200) : undefined
+        const strategy = body.strategy === 'critic' ? 'critic' : 'deep_dive'
+        const existing = AgentRuntime.find(id)
+
+        if (existing?.running) {
+          const b = getBudget(id)
+          b.maxSteps = clamp((b.maxSteps || 40) + addSteps, 1, 400)
+          b.maxMinutes = clamp((b.maxMinutes || 15) + addMinutes, 1, 360)
+          saveBudget(id, b)
+          if (focus) {
+            const prefix = strategy === 'critic' ? '【红队质疑复核】' : '【定向深挖聚焦】'
+            const steerMsg = insertMessage(id, {
+              role: 'user',
+              kind: 'steer',
+              content: `${prefix}${focus}`,
+            })
+            existing.steeringQueue.push(focus)
+            broadcast(id, 'message', steerMsg)
+          }
+          insertActivity(id, {
+            type: 'notice',
+            summary:
+              strategy === 'critic'
+                ? `用户发起红队质疑复核：+${addSteps} 步 / +${addMinutes} 分钟（新上限 ${b.maxSteps} 步 / ${b.maxMinutes} 分钟）· 已注入反证检索指令`
+                : `用户追加预算：+${addSteps} 步 / +${addMinutes} 分钟（新上限 ${b.maxSteps} 步 / ${b.maxMinutes} 分钟）${focus ? ' · 已注入定向深挖指令' : ''}`,
+            ok: true,
+          })
+          broadcast(id, 'state', stateSnapshot(id))
+          return json({ ok: true, mode: 'extended_live', strategy, maxSteps: b.maxSteps, maxMinutes: b.maxMinutes })
+        }
+
+        const notice = insertMessage(id, {
+          role: 'system',
+          kind: 'notice',
+          content:
+            strategy === 'critic'
+              ? `已追加预算（+${addSteps} 步 / +${addMinutes} 分钟），将围绕选定卡片启动「红队质疑复核」，专门检索反面证据、阴性结果与方法学局限。`
+              : focus
+                ? `已追加预算（+${addSteps} 步 / +${addMinutes} 分钟），将围绕指定卡片展开定向深挖。`
+                : `已追加预算（+${addSteps} 步 / +${addMinutes} 分钟），基于当前证据墙继续推进下一轮调查。`,
+        })
+        broadcast(id, 'message', notice)
+        const rt = AgentRuntime.get(id)
+        void rt.start(focus, addSteps, addMinutes).catch((e) => {
+          console.error('[extend-start]', e)
+        })
+        console.log(`[extend] restarted session=${id} strategy=${strategy} addSteps=${addSteps} addMinutes=${addMinutes}`)
+        return json({ ok: true, mode: 'restarted', strategy, addSteps, addMinutes })
+      }
+
+      if (action === 'edges' && method === 'POST') {
+        const body = await readBody(request)
+        const source = String(body.source || '').trim()
+        const target = String(body.target || '').trim()
+        const relation = String(body.relation || 'relates')
+        const label = typeof body.label === 'string' && body.label.trim() ? body.label.trim().slice(0, 40) : null
+        if (!source || !target || source === target) return errJson('source 与 target 必须为不同卡片', 400)
+        if (!EDGE_RELATIONS.includes(relation as any)) return errJson(`非法关系类型（合法值: ${EDGE_RELATIONS.join('/')}）`, 400)
+        const all = listNodes(id)
+        const srcNode = all.find((n) => n.id === source)
+        const tgtNode = all.find((n) => n.id === target)
+        if (!srcNode || !tgtNode) return errJson('指定的卡片不存在', 404)
+        const edge = insertEdge(id, source, target, relation as any, label)
+        if (!edge) return errJson('该关系边已存在', 409)
+        insertActivity(id, { type: 'notice', summary: `用户建立关系：「${srcNode.title}」--${relation}--> 「${tgtNode.title}」` })
+        touchSession(id)
+        broadcast(id, 'state', stateSnapshot(id))
+        return json({ ok: true, edge })
+      }
+
+      if (action === 'import-nodes' && method === 'POST') {
+        const body = await readBody(request)
+        const nodeIds = Array.isArray(body.nodeIds) ? body.nodeIds.map(String) : []
+        if (!nodeIds.length) return errJson('请选择至少 1 张要引入的卡片', 400)
+        const { imported, steerMessage } = importNodesFromSessions(id, nodeIds)
+        if (steerMessage) broadcast(id, 'message', steerMessage)
+        broadcast(id, 'state', stateSnapshot(id))
+        console.log(`[import-nodes] session=${id} imported=${imported.length}`)
+        return json({ ok: true, imported, count: imported.length })
       }
 
       if (action === 'layout' && method === 'POST') {
@@ -388,6 +769,122 @@ const server = Bun.serve({
         return json({ ok: true })
       }
 
+      return errJson('method not allowed', 405)
+    }
+
+    // --- /api/agent/sessions/:id/nodes/batch（多选批量删除/收藏/打标签） ---
+    const batchNodesMatch = path.match(/^\/api\/agent\/sessions\/([^/]+)\/nodes\/batch$/)
+    if (batchNodesMatch) {
+      const [, id] = batchNodesMatch
+      const row = getSessionRow(id)
+      if (!row) return errJson('session not found', 404)
+      if (method !== 'POST') return errJson('method not allowed', 405)
+      const body = await readBody(request)
+      const nodeIds = Array.isArray(body.nodeIds) ? body.nodeIds.map(String).filter(Boolean) : []
+      if (!nodeIds.length) return errJson('请选择至少 1 张卡片', 400)
+      const action = String(body.action || '')
+      let result: { affected: number }
+      if (action === 'delete') {
+        result = batchUpdateNodes(id, nodeIds, { action: 'delete' })
+      } else if (action === 'star') {
+        result = batchUpdateNodes(id, nodeIds, { action: 'star', starred: Boolean(body.starred) })
+      } else if (action === 'add_tags') {
+        const tags = Array.isArray(body.tags) ? body.tags.map(String).map((t: string) => t.trim()).filter(Boolean) : []
+        if (!tags.length) return errJson('请提供至少 1 个标签', 400)
+        result = batchUpdateNodes(id, nodeIds, { action: 'add_tags', tags })
+      } else if (action === 'remove_tags') {
+        const tags = Array.isArray(body.tags) ? body.tags.map(String).map((t: string) => t.trim()).filter(Boolean) : []
+        if (!tags.length) return errJson('请提供至少 1 个要移除的标签', 400)
+        result = batchUpdateNodes(id, nodeIds, { action: 'remove_tags', tags })
+      } else if (action === 'rename_tag') {
+        const fromTag = String(body.fromTag || '').trim()
+        const toTag = String(body.toTag || '').trim()
+        if (!fromTag || !toTag || fromTag === toTag) return errJson('请提供不同的原标签与新标签名称', 400)
+        result = batchUpdateNodes(id, nodeIds, { action: 'rename_tag', fromTag, toTag })
+      } else {
+        return errJson('不支持的批量操作（合法值: delete/star/add_tags/remove_tags/rename_tag）', 400)
+      }
+      broadcast(id, 'state', stateSnapshot(id))
+      console.log(`[nodes-batch] session=${id} action=${action} affected=${result.affected}`)
+      return json({ ok: true, affected: result.affected })
+    }
+
+    // --- /api/agent/sessions/:id/nodes/:nodeId（P6：单卡编辑与删除） ---
+    const nodeMatch = path.match(/^\/api\/agent\/sessions\/([^/]+)\/nodes\/([^/]+)$/)
+    if (nodeMatch) {
+      const [, id, nodeId] = nodeMatch
+      const row = getSessionRow(id)
+      if (!row) return errJson('session not found', 404)
+      if (method === 'PATCH') {
+        const body = await readBody(request)
+        const patch: Record<string, any> = {}
+        if (typeof body.title === 'string' && body.title.trim()) patch.title = body.title.trim()
+        if (typeof body.content === 'string') patch.content = body.content.trim()
+        if (typeof body.detail === 'string') patch.detail = body.detail.trim()
+        if (['new', 'strong', 'weak', 'contradicted'].includes(String(body.status))) patch.status = body.status
+        if (body.confidence === null) patch.confidence = null
+        else if (typeof body.confidence === 'number' && Number.isFinite(body.confidence)) patch.confidence = clamp(body.confidence, 0, 1)
+        if (Array.isArray(body.tags)) patch.tags = body.tags.map(String).map((t: string) => t.trim()).filter(Boolean).slice(0, 8)
+        if (typeof body.starred === 'boolean') patch.starred = body.starred
+        updateNode(id, nodeId, patch)
+        broadcast(id, 'state', stateSnapshot(id))
+        const updated = listNodes(id).find((n) => n.id === nodeId) ?? null
+        return json({ ok: true, node: updated })
+      }
+      if (method === 'DELETE') {
+        const ok = deleteNode(id, nodeId)
+        if (!ok) return errJson('node not found', 404)
+        broadcast(id, 'state', stateSnapshot(id))
+        return json({ ok: true })
+      }
+      return errJson('method not allowed', 405)
+    }
+
+    // --- /api/agent/sessions/:id/edges/batch（多选批量建立关系边） ---
+    const batchEdgesMatch = path.match(/^\/api\/agent\/sessions\/([^/]+)\/edges\/batch$/)
+    if (batchEdgesMatch) {
+      const [, id] = batchEdgesMatch
+      const row = getSessionRow(id)
+      if (!row) return errJson('session not found', 404)
+      if (method !== 'POST') return errJson('method not allowed', 405)
+      const body = await readBody(request)
+      const rawEdges = Array.isArray(body.edges) ? body.edges : []
+      if (!rawEdges.length) return errJson('请提供至少 1 条关系边', 400)
+      if (rawEdges.length > 200) return errJson('单次最多批量建立 200 条关系边', 400)
+      const normalized: { source: string; target: string; relation: any; label?: string | null }[] = []
+      for (const e of rawEdges) {
+        if (!e || typeof e !== 'object') continue
+        const relation = String(e.relation || 'relates')
+        if (!EDGE_RELATIONS.includes(relation as any)) {
+          return errJson(`非法关系类型（合法值: ${EDGE_RELATIONS.join('/')}）`, 400)
+        }
+        normalized.push({
+          source: String(e.source || '').trim(),
+          target: String(e.target || '').trim(),
+          relation,
+          label: typeof e.label === 'string' ? e.label : null,
+        })
+      }
+      const { created, skipped } = insertEdgesBatch(id, normalized)
+      if (created.length > 0) {
+        broadcast(id, 'state', stateSnapshot(id))
+      }
+      console.log(`[edges-batch] session=${id} created=${created.length} skipped=${skipped}`)
+      return json({ ok: true, created, count: created.length, skipped })
+    }
+
+    // --- /api/agent/sessions/:id/edges/:edgeId（P7：手动删除关系边） ---
+    const edgeMatch = path.match(/^\/api\/agent\/sessions\/([^/]+)\/edges\/([^/]+)$/)
+    if (edgeMatch) {
+      const [, id, edgeId] = edgeMatch
+      const row = getSessionRow(id)
+      if (!row) return errJson('session not found', 404)
+      if (method === 'DELETE') {
+        const ok = deleteEdge(id, edgeId)
+        if (!ok) return errJson('edge not found', 404)
+        broadcast(id, 'state', stateSnapshot(id))
+        return json({ ok: true })
+      }
       return errJson('method not allowed', 405)
     }
 

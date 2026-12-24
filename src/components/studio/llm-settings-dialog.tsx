@@ -12,11 +12,14 @@ import {
   Brain,
   CheckCircle2,
   ExternalLink,
+  Globe,
   KeyRound,
   Loader2,
   PlugZap,
   RefreshCw,
+  Search,
   Thermometer,
+  Trash2,
   XCircle,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -33,6 +36,8 @@ import {
   type ProviderModelInfo,
   type ProviderProfileInfo,
   type LlmTestResult,
+  type WebSearchProvider,
+  type WebSearchTestResult,
 } from '@/lib/types';
 
 const FACE_ORDER: AgentFace[] = ['interviewer', 'planner', 'investigator', 'synthesizer'];
@@ -42,6 +47,12 @@ const FACE_HINT: Record<AgentFace, string> = {
   investigator: 'ReAct 循环主脑',
   synthesizer: '结案叙事与评分',
 };
+const WEB_SEARCH_OPTIONS: { id: WebSearchProvider; label: string; hint: string }[] = [
+  { id: 'auto', label: '自动降级', hint: 'Tavily → Brave → 内置' },
+  { id: 'tavily', label: 'Tavily', hint: 'AI 搜索与抽取' },
+  { id: 'brave', label: 'Brave', hint: '独立网页索引' },
+  { id: 'zai', label: '内置网关', hint: 'z-ai SDK' },
+];
 
 export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boolean) => void }) {
   const [catalog, setCatalog] = useState<ProviderProfileInfo[]>([]);
@@ -60,10 +71,24 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
     investigator: true,
     synthesizer: true,
   });
+  const [faceModels, setFaceModels] = useState<Partial<Record<AgentFace, string>>>({});
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<LlmTestResult | null>(null);
+
+  // ---- Web 搜索配置 ----
+  const [webSearchProvider, setWebSearchProvider] = useState<WebSearchProvider>('auto');
+  const [tavilyApiKey, setTavilyApiKey] = useState('');
+  const [braveApiKey, setBraveApiKey] = useState('');
+  const [hasTavilyKey, setHasTavilyKey] = useState(false);
+  const [hasBraveKey, setHasBraveKey] = useState(false);
+  const [tavilyKeyMasked, setTavilyKeyMasked] = useState('');
+  const [braveKeyMasked, setBraveKeyMasked] = useState('');
+  const [clearTavilyKey, setClearTavilyKey] = useState(false);
+  const [clearBraveKey, setClearBraveKey] = useState(false);
+  const [testingWebSearch, setTestingWebSearch] = useState(false);
+  const [webSearchTestResult, setWebSearchTestResult] = useState<WebSearchTestResult | null>(null);
 
   // ---- 远端模型列表发现（Task 12） ----
   const [remoteModels, setRemoteModels] = useState<ProviderModelInfo[] | null>(null);
@@ -77,6 +102,7 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
     if (!open) return;
     setLoading(true);
     setTestResult(null);
+    setWebSearchTestResult(null);
     setRemoteModels(null);
     setRemoteModelsNote(null);
     lastAutoSig.current = '';
@@ -93,6 +119,17 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
         setBaseUrlOverride(settings.baseUrlOverride);
         setTemperature(settings.temperature == null ? '' : String(settings.temperature));
         setThinking(settings.thinking);
+        setFaceModels(settings.faceModels ?? {});
+        const ws = settings.webSearch;
+        setWebSearchProvider(ws?.provider ?? 'auto');
+        setHasTavilyKey(Boolean(ws?.hasTavilyKey));
+        setHasBraveKey(Boolean(ws?.hasBraveKey));
+        setTavilyKeyMasked(ws?.tavilyKeyMasked ?? '');
+        setBraveKeyMasked(ws?.braveKeyMasked ?? '');
+        setTavilyApiKey('');
+        setBraveApiKey('');
+        setClearTavilyKey(false);
+        setClearBraveKey(false);
       })
       .catch((e) => toast.error(`读取配置失败：${e.message}`))
       .finally(() => setLoading(false));
@@ -100,6 +137,7 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
 
   const profile = catalog.find((p) => p.id === providerId);
   const isBuiltin = providerId === 'builtin';
+  const supportsThinking = isBuiltin || providerId === 'anthropic';
   const effectiveModel = modelInput.trim() || model || profile?.defaultModel || '';
   const catalogModels = profile?.models ?? [];
   const models = remoteModels ?? catalogModels;
@@ -165,6 +203,35 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
     return () => clearTimeout(t);
   }, [loading, providerId, apiKey, baseUrlOverride, catalog, keyConfigured, fetchModels]);
 
+  const buildWebSearchPatch = useCallback(
+    () => ({
+      provider: webSearchProvider,
+      ...(tavilyApiKey.trim()
+        ? { tavilyApiKey: tavilyApiKey.trim() }
+        : clearTavilyKey
+          ? { clearTavilyApiKey: true }
+          : {}),
+      ...(braveApiKey.trim()
+        ? { braveApiKey: braveApiKey.trim() }
+        : clearBraveKey
+          ? { clearBraveApiKey: true }
+          : {}),
+    }),
+    [webSearchProvider, tavilyApiKey, clearTavilyKey, braveApiKey, clearBraveKey]
+  );
+
+  const syncWebSearchView = useCallback((ws?: LlmSettingsView['webSearch']) => {
+    setWebSearchProvider(ws?.provider ?? 'auto');
+    setHasTavilyKey(Boolean(ws?.hasTavilyKey));
+    setHasBraveKey(Boolean(ws?.hasBraveKey));
+    setTavilyKeyMasked(ws?.tavilyKeyMasked ?? '');
+    setBraveKeyMasked(ws?.braveKeyMasked ?? '');
+    setTavilyApiKey('');
+    setBraveApiKey('');
+    setClearTavilyKey(false);
+    setClearBraveKey(false);
+  }, []);
+
   const save = useCallback(async () => {
     if (!isBuiltin && !profile?.keyless && !keyConfigured && !apiKey.trim()) {
       toast.error('请填写 API Key，或切回内置网关');
@@ -176,42 +243,62 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
     }
     setSaving(true);
     try {
-      await agentApi.saveLlmConfig({
+      const res = await agentApi.saveLlmConfig({
         providerId,
         model: effectiveModel,
         ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
         baseUrlOverride,
         ...(temperature.trim() === '' ? { temperature: null } : { temperature: Number(temperature) }),
         thinking,
+        faceModels,
+        webSearch: buildWebSearchPatch(),
       });
       savedProviderId.current = providerId;
       setApiKey('');
-      setHasKey(true);
-      toast.success('LLM 配置已保存，下次调用即生效');
+      setHasKey(res.settings.hasKey);
+      syncWebSearchView(res.settings.webSearch);
+      toast.success('LLM 与 Web 搜索配置已保存，下次调用即生效');
       onOpenChange(false);
     } catch (e) {
       toast.error(`保存失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setSaving(false);
     }
-  }, [isBuiltin, profile, keyConfigured, apiKey, providerId, baseUrlOverride, effectiveModel, temperature, thinking, onOpenChange]);
+  }, [
+    isBuiltin,
+    profile,
+    keyConfigured,
+    apiKey,
+    providerId,
+    baseUrlOverride,
+    effectiveModel,
+    temperature,
+    thinking,
+    faceModels,
+    buildWebSearchPatch,
+    syncWebSearchView,
+    onOpenChange,
+  ]);
 
   const runTest = useCallback(async () => {
     setTesting(true);
     setTestResult(null);
     try {
       // 测试前先把当前表单状态保存（后端按持久化配置测试）
-      await agentApi.saveLlmConfig({
+      const res = await agentApi.saveLlmConfig({
         providerId,
         model: effectiveModel,
         ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
         baseUrlOverride,
         ...(temperature.trim() === '' ? { temperature: null } : { temperature: Number(temperature) }),
         thinking,
+        faceModels,
+        webSearch: buildWebSearchPatch(),
       });
       savedProviderId.current = providerId;
-      setHasKey(true);
+      setHasKey(res.settings.hasKey);
       setApiKey('');
+      syncWebSearchView(res.settings.webSearch);
       const r = await agentApi.testLlmConfig();
       setTestResult(r);
     } catch (e) {
@@ -219,271 +306,663 @@ export function LlmSettingsDialog({ open, onOpenChange }: { open: boolean; onOpe
     } finally {
       setTesting(false);
     }
-  }, [providerId, effectiveModel, apiKey, baseUrlOverride, temperature, thinking]);
+  }, [providerId, effectiveModel, apiKey, baseUrlOverride, temperature, thinking, faceModels, buildWebSearchPatch, syncWebSearchView]);
+
+  const runWebSearchTest = useCallback(async () => {
+    setTestingWebSearch(true);
+    setWebSearchTestResult(null);
+    try {
+      const res = await agentApi.saveLlmConfig({
+        webSearch: buildWebSearchPatch(),
+      });
+      syncWebSearchView(res.settings.webSearch);
+      const r = await agentApi.testWebSearch();
+      setWebSearchTestResult(r);
+    } catch (e) {
+      setWebSearchTestResult({
+        ok: false,
+        provider: webSearchProvider,
+        latencyMs: 0,
+        count: 0,
+        error: e instanceof Error ? e.message : String(e),
+      });
+    } finally {
+      setTestingWebSearch(false);
+    }
+  }, [buildWebSearchPatch, syncWebSearchView, webSearchProvider]);
+
+  const [activeTab, setActiveTab] = useState<'llm' | 'web'>('llm');
+
+  const webSearchConfigured = (hasTavilyKey && !clearTavilyKey) || (hasBraveKey && !clearBraveKey);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="studio-scroll max-h-[92dvh] max-w-[560px] overflow-y-auto border-stone-300 bg-[#f7f4ee] dark:border-stone-700 dark:bg-[#171411]">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2 font-display text-[15px] text-stone-800 dark:text-stone-100">
-            <PlugZap size={15} className="text-[#a3450f]" />
-            LLM 配置
-          </DialogTitle>
+      <DialogContent className="flex max-h-[88dvh] w-[94vw] max-w-[780px] flex-col gap-0 overflow-hidden border-stone-300/90 bg-[#f7f4ee] p-0 shadow-xl dark:border-stone-700 dark:bg-[#171411] sm:max-w-[780px]">
+        {/* 固定顶栏：标题 + 分段标签切换 */}
+        <DialogHeader className="flex-none border-b border-stone-300/70 bg-[#fbf8f2] px-5 py-3.5 pr-12 dark:border-stone-800 dark:bg-[#1c1814]">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#a3450f]/12 text-[#a3450f] dark:bg-amber-500/15 dark:text-amber-400">
+                <PlugZap size={15} />
+              </div>
+              <div className="min-w-0">
+                <DialogTitle className="font-display text-[15px] font-bold leading-tight text-stone-800 dark:text-stone-100">
+                  LLM 与检索配置
+                </DialogTitle>
+                <p className="mt-0.5 truncate text-[11px] text-stone-500 dark:text-stone-400">
+                  {profile?.displayName ?? providerId}
+                  {effectiveModel ? ` · ${effectiveModel}` : ''}
+                </p>
+              </div>
+            </div>
+
+            {/* 分段切换：大模型与推理 / Web 搜索 */}
+            <div className="inline-flex items-center rounded-lg border border-stone-300/80 bg-stone-200/50 p-0.5 dark:border-stone-700 dark:bg-stone-900/70">
+              <button
+                type="button"
+                onClick={() => setActiveTab('llm')}
+                className={cn(
+                  'flex items-center gap-1.5 rounded-md px-3 py-1 text-[12px] font-medium transition-all',
+                  activeTab === 'llm'
+                    ? 'bg-white text-stone-900 shadow-xs dark:bg-stone-800 dark:text-stone-100'
+                    : 'text-stone-500 hover:text-stone-800 dark:text-stone-400 dark:hover:text-stone-200'
+                )}
+              >
+                <Brain size={12.5} className={activeTab === 'llm' ? 'text-[#a3450f] dark:text-amber-400' : undefined} />
+                模型与推理
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('web')}
+                className={cn(
+                  'flex items-center gap-1.5 rounded-md px-3 py-1 text-[12px] font-medium transition-all',
+                  activeTab === 'web'
+                    ? 'bg-white text-stone-900 shadow-xs dark:bg-stone-800 dark:text-stone-100'
+                    : 'text-stone-500 hover:text-stone-800 dark:text-stone-400 dark:hover:text-stone-200'
+                )}
+              >
+                <Globe size={12.5} className={activeTab === 'web' ? 'text-[#a3450f] dark:text-amber-400' : undefined} />
+                Web 搜索
+                {webSearchConfigured && (
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" title="已配置搜索 Key" />
+                )}
+              </button>
+            </div>
+          </div>
         </DialogHeader>
 
-        {loading ? (
-          <div className="flex items-center justify-center py-10 text-stone-400">
-            <Loader2 size={18} className="animate-spin" />
-          </div>
-        ) : (
-          <div className="space-y-4">
-            {/* 供应商目录 */}
-            <div className="space-y-1.5">
-              <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-stone-700 dark:text-stone-200">
-                <PlugZap size={12} className="text-amber-700" /> 供应商
-                <span className="text-[10.5px] font-normal text-stone-400">（{catalog.length} 家可选）</span>
-              </div>
-              <div className="grid grid-cols-3 gap-1.5">
-                {catalog.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => {
-                      setProviderId(p.id);
-                      setModel(p.defaultModel || '');
-                      setModelInput('');
-                      setTestResult(null);
-                      setRemoteModels(null);
-                      setRemoteModelsNote(null);
-                    }}
-                    className={cn(
-                      'rounded-xl border px-2 py-2 text-center transition-all',
-                      providerId === p.id
-                        ? 'border-[#a3450f] bg-[#fdf3d7] shadow-sm dark:border-amber-600 dark:bg-amber-950/40'
-                        : 'border-stone-300 bg-white/60 hover:border-stone-400 dark:border-stone-700 dark:bg-stone-800/50 dark:hover:border-stone-500'
-                    )}
-                  >
-                    <div className={cn('text-[12px] font-semibold leading-tight', providerId === p.id ? 'text-[#8a380c] dark:text-amber-300' : 'text-stone-700 dark:text-stone-200')}>
-                      {p.displayName}
-                    </div>
-                    <div className="mt-0.5 truncate text-[10px] text-stone-400">
-                      {p.keyless ? '无需 Key' : p.models.length ? `${p.models.length} 个模型` : '填 URL + Key'}
-                    </div>
-                  </button>
-                ))}
-              </div>
-              {profile?.docsUrl && (
-                <a
-                  href={profile.docsUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 text-[11px] text-emerald-800 underline-offset-2 hover:underline dark:text-emerald-400"
-                >
-                  获取 API Key <ExternalLink size={10} />
-                </a>
-              )}
-              {profile?.note && (
-                <p className="text-[10.5px] leading-relaxed text-amber-700 dark:text-amber-500">{profile.note}</p>
-              )}
+        {/* 主体内容区 */}
+        <div className="studio-scroll min-h-0 flex-1 overflow-y-auto px-5 py-4">
+          {loading ? (
+            <div className="flex items-center justify-center py-16 text-stone-400">
+              <Loader2 size={20} className="animate-spin" />
             </div>
-
-            {/* 模型 */}
-            <div className="space-y-1.5">
-              <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-stone-700 dark:text-stone-200">
-                模型 {isBuiltin && <span className="text-[10.5px] font-normal text-stone-400">（内置网关由环境固定）</span>}
-              </div>
-              <div className="flex gap-2">
-                {models.length > 0 ? (
-                  <Select value={model || profile?.defaultModel || ''} onValueChange={(v) => { setModel(v); setModelInput(''); }}>
-                    <SelectTrigger className="h-9 min-w-0 flex-1 border-stone-300 bg-white/70 text-[13px] dark:border-stone-700 dark:bg-stone-800/70">
-                      <SelectValue placeholder="选择模型" />
-                    </SelectTrigger>
-                    <SelectContent className="max-h-72 border-stone-300 bg-[#fdfaf1] dark:border-stone-700 dark:bg-stone-900">
-                      {models.map((m) => (
-                        <SelectItem key={m.id} value={m.id} className="text-[13px]">
-                          <span className="max-w-[300px] truncate">{m.name}</span>
-                          {m.contextWindow ? <span className="ml-1 shrink-0 text-[10px] text-stone-400">{Math.round(m.contextWindow / 1000)}k ctx</span> : null}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                ) : (
-                  <Input
-                    value={modelInput || model}
-                    onChange={(e) => setModelInput(e.target.value)}
-                    placeholder="模型 ID，如 deepseek-chat / gpt-4o"
-                    className="h-9 min-w-0 flex-1 border-stone-300 bg-white/70 text-[12.5px] font-mono dark:border-stone-700 dark:bg-stone-800/70"
-                  />
-                )}
-                {!isBuiltin && profile?.supportsModelList !== false && (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="h-9 shrink-0 gap-1 border-stone-300 px-2.5 text-[11.5px] text-stone-700 dark:border-stone-600 dark:text-stone-200"
-                    onClick={() => void fetchModels({ manual: true })}
-                    disabled={fetchingModels}
-                  >
-                    {fetchingModels ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
-                    获取列表
-                  </Button>
-                )}
-              </div>
-              <Input
-                value={models.length > 0 ? modelInput : ''}
-                onChange={(e) => setModelInput(e.target.value)}
-                placeholder={models.length > 0 ? '或手填模型 ID（不在列表中时）' : ''}
-                className={cn(
-                  'h-9 border-stone-300 bg-white/70 text-[12.5px] font-mono dark:border-stone-700 dark:bg-stone-800/70',
-                  models.length === 0 && 'hidden'
-                )}
-              />
-              {remoteModelsNote && (
-                <p className={cn('text-[10.5px] leading-relaxed', remoteModels ? 'text-emerald-700 dark:text-emerald-400' : 'text-stone-400')}>
-                  {remoteModels ? remoteModelsNote : `⚠ ${remoteModelsNote}`}
-                </p>
-              )}
-            </div>
-
-            {/* API Key */}
-            {!isBuiltin && (
-              <div className="space-y-1.5">
-                <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-stone-700 dark:text-stone-200">
-                  <KeyRound size={12} className="text-amber-700" /> API Key
-                  {keyConfigured && <span className="text-[10.5px] font-normal text-emerald-700 dark:text-emerald-400">已配置（填写可覆盖）</span>}
-                </div>
-                <Input
-                  type="password"
-                  value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
-                  placeholder={profile?.keyless ? '本地服务无需 Key，可留空' : `sk-…（${profile?.apiKeyEnv || '环境变量兜底'}）`}
-                  className="h-9 border-stone-300 bg-white/70 text-[12.5px] font-mono dark:border-stone-700 dark:bg-stone-800/70"
-                  autoComplete="off"
-                />
-                <p className="text-[10.5px] leading-relaxed text-stone-400">
-                  填写后自动拉取该供应商的模型列表。Key 只保存在本机 agent-service 的 SQLite 中，不经过任何第三方；留空时读取环境变量 {profile?.apiKeyEnv || '—'}。
-                </p>
-              </div>
-            )}
-
-            {/* Base URL 覆盖 */}
-            {!isBuiltin && (
-              <div className="space-y-1.5">
-                <div className="text-[12.5px] font-medium text-stone-700 dark:text-stone-200">Base URL</div>
-                <Input
-                  value={baseUrlOverride}
-                  onChange={(e) => setBaseUrlOverride(e.target.value)}
-                  placeholder={profile?.baseURL || 'https://…/v1'}
-                  className="h-9 border-stone-300 bg-white/70 text-[12.5px] font-mono dark:border-stone-700 dark:bg-stone-800/70"
-                />
-                <p className="text-[10.5px] leading-relaxed text-stone-400">
-                  {providerId === 'custom' ? '必填：任何 OpenAI 兼容端点（/chat/completions）' : '留空使用默认地址；支持代理或私有部署'}
-                </p>
-              </div>
-            )}
-
-            {/* 温度 */}
-            <div className="space-y-1.5">
-              <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-stone-700 dark:text-stone-200">
-                <Thermometer size={12} className="text-amber-700" /> 采样温度
-              </div>
-              <div className="flex items-center gap-2">
-                <Input
-                  value={temperature}
-                  onChange={(e) => setTemperature(e.target.value)}
-                  placeholder="留空 = 供应商默认"
-                  inputMode="decimal"
-                  className="h-9 w-36 border-stone-300 bg-white/70 text-[12.5px] dark:border-stone-700 dark:bg-stone-800/70"
-                />
-                <p className="text-[10.5px] leading-relaxed text-stone-400">0–2；调查类建议 0.2–0.7</p>
-              </div>
-            </div>
-
-            {/* thinking 分面孔开关 */}
-            <div className="space-y-1.5">
-              <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-stone-700 dark:text-stone-200">
-                <Brain size={12} className="text-amber-700" /> 长链推理（thinking）
-                {!isBuiltin && <span className="text-[10.5px] font-normal text-stone-400">（内置网关专属；DeepSeek R1 类模型由服务端原生推理）</span>}
-              </div>
-              <div className="rounded-xl border border-stone-300/70 bg-white/50 p-1 dark:border-stone-700 dark:bg-stone-800/40">
-                {FACE_ORDER.map((face, i) => (
-                  <div
-                    key={face}
-                    className={cn(
-                      'flex items-center justify-between px-2.5 py-2',
-                      i > 0 && 'border-t border-stone-200/70 dark:border-stone-700/50'
-                    )}
-                  >
-                    <div className="leading-tight">
-                      <div className="text-[12.5px] font-medium text-stone-700 dark:text-stone-200">{AGENT_FACE_LABEL[face]}</div>
-                      <div className="text-[10.5px] text-stone-400">{FACE_HINT[face]}</div>
-                    </div>
-                    <Switch
-                      checked={thinking[face]}
-                      onCheckedChange={(v) => setThinking((t) => ({ ...t, [face]: v }))}
-                      disabled={!isBuiltin}
-                      aria-label={`${AGENT_FACE_LABEL[face]} thinking 开关`}
-                    />
+          ) : activeTab === 'llm' ? (
+            <div className="space-y-4">
+              {/* 1. 供应商目录：5 列紧凑网格，彻底告别文字尴尬换行 */}
+              <section className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-stone-700 dark:text-stone-200">
+                    <PlugZap size={13} className="text-[#a3450f] dark:text-amber-400" />
+                    供应商
+                    <span className="text-[11px] font-normal text-stone-400">（{catalog.length} 家可选）</span>
                   </div>
-                ))}
-              </div>
-            </div>
+                  {profile?.docsUrl && (
+                    <a
+                      href={profile.docsUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-800 underline-offset-2 hover:underline dark:text-emerald-400"
+                    >
+                      获取 {profile.displayName} API Key <ExternalLink size={10} />
+                    </a>
+                  )}
+                </div>
 
-            {/* 连接测试 */}
-            <div className="space-y-1.5">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-8 gap-1.5 border-stone-300 text-[12.5px]"
-                onClick={() => void runTest()}
-                disabled={testing}
-              >
-                {testing ? <Loader2 size={13} className="animate-spin" /> : <PlugZap size={13} className="text-amber-700" />}
-                测试连接
-              </Button>
+                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 md:grid-cols-5">
+                  {catalog.map((p) => {
+                    const selected = providerId === p.id;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        title={p.displayName}
+                        onClick={() => {
+                          setProviderId(p.id);
+                          setModel(p.defaultModel || '');
+                          setModelInput('');
+                          setTestResult(null);
+                          setRemoteModels(null);
+                          setRemoteModelsNote(null);
+                        }}
+                        className={cn(
+                          'group relative rounded-lg border px-2.5 py-2 text-left transition-all',
+                          selected
+                            ? 'border-[#a3450f] bg-[#fdf3dc] shadow-xs ring-1 ring-[#a3450f]/20 dark:border-amber-500 dark:bg-amber-950/45'
+                            : 'border-stone-300/80 bg-white/70 hover:border-stone-400 hover:bg-white dark:border-stone-700/80 dark:bg-stone-800/50 dark:hover:border-stone-500'
+                        )}
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span
+                            className={cn(
+                              'truncate text-[12px] font-semibold leading-snug',
+                              selected ? 'text-[#8a380c] dark:text-amber-300' : 'text-stone-700 dark:text-stone-200'
+                            )}
+                          >
+                            {p.displayName}
+                          </span>
+                          {selected && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#a3450f] dark:bg-amber-400" />}
+                        </div>
+                        <div className="mt-0.5 truncate text-[10px] text-stone-400">
+                          {p.keyless ? '无需 Key' : p.models.length ? `${p.models.length} 个模型` : '自定义 URL + Key'}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {profile?.note && (
+                  <p className="rounded-lg border border-amber-300/60 bg-amber-50/70 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-300">
+                    {profile.note}
+                  </p>
+                )}
+              </section>
+
+              {/* 2. 连接与模型参数：双列卡片式排版 */}
+              <section className="rounded-xl border border-stone-300/75 bg-white/75 p-4 shadow-2xs dark:border-stone-700/80 dark:bg-stone-900/45">
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                  {/* 模型 */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[12px] font-medium text-stone-700 dark:text-stone-200">
+                      <span>模型</span>
+                      {isBuiltin && <span className="text-[10.5px] font-normal text-stone-400">内置网关固定</span>}
+                    </div>
+                    <div className="flex gap-1.5">
+                      {models.length > 0 ? (
+                        <Select value={model || profile?.defaultModel || ''} onValueChange={(v) => { setModel(v); setModelInput(''); }}>
+                          <SelectTrigger className="h-9 min-w-0 flex-1 border-stone-300 bg-white text-[12.5px] dark:border-stone-700 dark:bg-stone-800/80">
+                            <SelectValue placeholder="选择模型" />
+                          </SelectTrigger>
+                          <SelectContent className="max-h-72 border-stone-300 bg-[#fdfaf1] dark:border-stone-700 dark:bg-stone-900">
+                            {models.map((m) => (
+                              <SelectItem key={m.id} value={m.id} className="text-[12.5px]">
+                                <span className="max-w-[280px] truncate">{m.name}</span>
+                                {m.contextWindow ? <span className="ml-1 shrink-0 text-[10px] text-stone-400">{Math.round(m.contextWindow / 1000)}k</span> : null}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      ) : (
+                        <Input
+                          value={modelInput || model}
+                          onChange={(e) => setModelInput(e.target.value)}
+                          placeholder="如 deepseek-chat / gpt-4o"
+                          className="h-9 min-w-0 flex-1 border-stone-300 bg-white font-mono text-[12px] dark:border-stone-700 dark:bg-stone-800/80"
+                        />
+                      )}
+                      {!isBuiltin && profile?.supportsModelList !== false && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-9 shrink-0 gap-1 border-stone-300 bg-white px-2.5 text-[11.5px] text-stone-700 hover:bg-stone-50 dark:border-stone-600 dark:bg-stone-800 dark:text-stone-200"
+                          onClick={() => void fetchModels({ manual: true })}
+                          disabled={fetchingModels}
+                        >
+                          {fetchingModels ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+                          拉取
+                        </Button>
+                      )}
+                    </div>
+                    {models.length > 0 && (
+                      <Input
+                        value={modelInput}
+                        onChange={(e) => setModelInput(e.target.value)}
+                        placeholder="或手填自定义模型 ID（覆盖上方选择）"
+                        className="h-8 border-stone-300/80 bg-white/80 font-mono text-[11.5px] dark:border-stone-700 dark:bg-stone-800/60"
+                      />
+                    )}
+                    {remoteModelsNote && (
+                      <p className={cn('text-[10.5px] leading-snug', remoteModels ? 'text-emerald-700 dark:text-emerald-400' : 'text-stone-400')}>
+                        {remoteModels ? remoteModelsNote : `⚠ ${remoteModelsNote}`}
+                      </p>
+                    )}
+                  </div>
+
+                  {/* 采样温度 */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[12px] font-medium text-stone-700 dark:text-stone-200">
+                      <span className="flex items-center gap-1">
+                        <Thermometer size={12} className="text-[#a3450f] dark:text-amber-400" /> 采样温度
+                      </span>
+                      <span className="text-[10.5px] font-normal text-stone-400">调查建议 0.2–0.7</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <Input
+                        value={temperature}
+                        onChange={(e) => setTemperature(e.target.value)}
+                        placeholder="留空 = 默认"
+                        inputMode="decimal"
+                        className="h-9 w-28 border-stone-300 bg-white text-[12.5px] tabular-nums dark:border-stone-700 dark:bg-stone-800/80"
+                      />
+                      <div className="flex flex-wrap items-center gap-1">
+                        {[
+                          { label: '默认', val: '' },
+                          { label: '0.2', val: '0.2' },
+                          { label: '0.5', val: '0.5' },
+                          { label: '0.7', val: '0.7' },
+                        ].map((preset) => (
+                          <button
+                            key={preset.label}
+                            type="button"
+                            onClick={() => setTemperature(preset.val)}
+                            className={cn(
+                              'rounded-md border px-2 py-1 text-[11px] transition-colors',
+                              temperature === preset.val
+                                ? 'border-[#a3450f]/60 bg-[#fdf3dc] font-medium text-[#8a380c] dark:border-amber-600 dark:bg-amber-950/40 dark:text-amber-300'
+                                : 'border-stone-300/80 bg-white/80 text-stone-500 hover:bg-stone-100 dark:border-stone-700 dark:bg-stone-800/60 dark:text-stone-400'
+                            )}
+                          >
+                            {preset.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* API Key */}
+                  {!isBuiltin && (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-[12px] font-medium text-stone-700 dark:text-stone-200">
+                        <span className="flex items-center gap-1">
+                          <KeyRound size={12} className="text-[#a3450f] dark:text-amber-400" /> API Key
+                        </span>
+                        {keyConfigured && (
+                          <span className="rounded-full bg-emerald-100/90 px-2 py-0.5 text-[10px] font-medium text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300">
+                            已配置（可覆盖）
+                          </span>
+                        )}
+                      </div>
+                      <Input
+                        type="password"
+                        value={apiKey}
+                        onChange={(e) => setApiKey(e.target.value)}
+                        placeholder={profile?.keyless ? '本地服务无需 Key，可留空' : `sk-…（${profile?.apiKeyEnv || '环境变量兜底'}）`}
+                        className="h-9 border-stone-300 bg-white font-mono text-[12px] dark:border-stone-700 dark:bg-stone-800/80"
+                        autoComplete="off"
+                      />
+                      <p className="text-[10.5px] leading-snug text-stone-400">
+                        仅存本机 SQLite，填完后自动拉取模型列表；留空读取 {profile?.apiKeyEnv || '环境变量'}。
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Base URL */}
+                  {!isBuiltin && (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-[12px] font-medium text-stone-700 dark:text-stone-200">
+                        <span>Base URL</span>
+                        <span className="text-[10.5px] font-normal text-stone-400">
+                          {providerId === 'custom' ? '必填' : '可选覆盖'}
+                        </span>
+                      </div>
+                      <Input
+                        value={baseUrlOverride}
+                        onChange={(e) => setBaseUrlOverride(e.target.value)}
+                        placeholder={profile?.baseURL || 'https://…/v1'}
+                        className="h-9 border-stone-300 bg-white font-mono text-[12px] dark:border-stone-700 dark:bg-stone-800/80"
+                      />
+                      <p className="text-[10.5px] leading-snug text-stone-400">
+                        {providerId === 'custom' ? 'OpenAI 兼容端点（/chat/completions）' : '留空使用默认地址，支持代理或私有部署'}
+                      </p>
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              {/* 3. 分角色路由（独立模型覆盖 + 长链推理开关）：2x2 紧凑卡片网格 */}
+              <section className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-stone-700 dark:text-stone-200">
+                    <Brain size={13} className="text-[#a3450f] dark:text-amber-400" />
+                    分角色模型路由与长链推理
+                  </div>
+                  {providerId === 'anthropic' ? (
+                    <span className="text-[10.5px] text-emerald-700 dark:text-emerald-400">
+                      支持按角色指定模型与 Claude Extended Thinking
+                    </span>
+                  ) : (
+                    <span className="text-[10.5px] text-stone-400">
+                      留空默认跟随主模型；可为规划/综合单独配强推理模型
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {FACE_ORDER.map((face) => (
+                    <div
+                      key={face}
+                      className="space-y-2 rounded-xl border border-stone-300/75 bg-white/75 px-3 py-2.5 transition-colors dark:border-stone-700/80 dark:bg-stone-900/45"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0 leading-tight">
+                          <div className="text-[12.5px] font-medium text-stone-700 dark:text-stone-200">
+                            {AGENT_FACE_LABEL[face]}
+                          </div>
+                          <div className="mt-0.5 truncate text-[10.5px] text-stone-400">
+                            {FACE_HINT[face]}
+                          </div>
+                        </div>
+                        <Switch
+                          checked={thinking[face]}
+                          onCheckedChange={(v) => setThinking((t) => ({ ...t, [face]: v }))}
+                          disabled={!supportsThinking}
+                          aria-label={`${AGENT_FACE_LABEL[face]} thinking 开关`}
+                          title={supportsThinking ? '长链推理开关' : '仅内置网关与 Anthropic 支持独立开关'}
+                        />
+                      </div>
+                      {!isBuiltin && (
+                        <Input
+                          value={faceModels[face] ?? ''}
+                          onChange={(e) =>
+                            setFaceModels((m) => ({ ...m, [face]: e.target.value }))
+                          }
+                          placeholder={`跟随主模型 (${effectiveModel || '默认'})`}
+                          className="h-7 border-stone-300/80 bg-white/90 font-mono text-[11px] dark:border-stone-700 dark:bg-stone-900/80"
+                        />
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </section>
+
+              {/* LLM 连接测试结果 */}
               {testResult && (
                 <div
                   className={cn(
-                    'flex items-start gap-1.5 rounded-lg border px-2.5 py-2 text-[11.5px] leading-relaxed',
+                    'flex items-start gap-2 rounded-xl border px-3 py-2.5 text-[12px] leading-relaxed',
                     testResult.ok
-                      ? 'border-emerald-400/60 bg-emerald-50/70 text-emerald-800 dark:border-emerald-700/50 dark:bg-emerald-950/30 dark:text-emerald-300'
-                      : 'border-red-400/60 bg-red-50/70 text-red-800 dark:border-red-800/50 dark:bg-red-950/30 dark:text-red-300'
+                      ? 'border-emerald-400/60 bg-emerald-50/80 text-emerald-900 dark:border-emerald-700/50 dark:bg-emerald-950/35 dark:text-emerald-200'
+                      : 'border-red-400/60 bg-red-50/80 text-red-900 dark:border-red-800/50 dark:bg-red-950/35 dark:text-red-200'
                   )}
                   role="status"
                 >
-                  {testResult.ok ? <CheckCircle2 size={13} className="mt-0.5 shrink-0" /> : <XCircle size={13} className="mt-0.5 shrink-0" />}
+                  {testResult.ok ? <CheckCircle2 size={15} className="mt-0.5 shrink-0" /> : <XCircle size={15} className="mt-0.5 shrink-0" />}
                   <div className="min-w-0">
                     {testResult.ok ? (
                       <>
-                        连接正常 · {testResult.model} · {testResult.latencyMs}ms
-                        {testResult.reply ? <span className="text-stone-400"> · 回复「{testResult.reply.slice(0, 20)}」</span> : null}
+                        连接正常 · <span className="font-mono">{testResult.model}</span> · {testResult.latencyMs}ms
+                        {testResult.reply ? <span className="text-stone-500 dark:text-stone-400"> · 回复「{testResult.reply.slice(0, 28)}」</span> : null}
                       </>
                     ) : (
                       <>
                         连接失败 · {testResult.provider}/{testResult.model}
-                        {testResult.error ? <div className="break-all text-red-700 dark:text-red-400">{testResult.error}</div> : null}
+                        {testResult.error ? <div className="mt-0.5 break-all text-[11px] text-red-700 dark:text-red-300">{testResult.error}</div> : null}
                       </>
                     )}
                   </div>
                 </div>
               )}
             </div>
-          </div>
-        )}
+          ) : (
+            /* Tab 2: Web 搜索配置 */
+            <div className="space-y-4">
+              <section className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-stone-700 dark:text-stone-200">
+                    <Globe size={13} className="text-[#a3450f] dark:text-amber-400" />
+                    搜索引擎路由
+                    <span className="text-[11px] font-normal text-stone-400">（web_search / web_read）</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 text-[10.5px]">
+                    <span
+                      className={cn(
+                        'rounded-full px-2 py-0.5 font-medium',
+                        hasTavilyKey && !clearTavilyKey
+                          ? 'bg-emerald-100/90 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
+                          : 'bg-stone-200/80 text-stone-500 dark:bg-stone-800 dark:text-stone-400'
+                      )}
+                    >
+                      Tavily {hasTavilyKey && !clearTavilyKey ? '已配置' : '未配置'}
+                    </span>
+                    <span
+                      className={cn(
+                        'rounded-full px-2 py-0.5 font-medium',
+                        hasBraveKey && !clearBraveKey
+                          ? 'bg-emerald-100/90 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
+                          : 'bg-stone-200/80 text-stone-500 dark:bg-stone-800 dark:text-stone-400'
+                      )}
+                    >
+                      Brave {hasBraveKey && !clearBraveKey ? '已配置' : '未配置'}
+                    </span>
+                  </div>
+                </div>
 
-        <DialogFooter className="gap-2">
-          <Button variant="outline" onClick={() => onOpenChange(false)} className="border-stone-300 text-[13px]">
-            取消
-          </Button>
-          <Button
-            onClick={() => void save()}
-            disabled={saving || loading}
-            className="bg-gradient-to-b from-[#a3450f] to-[#8a380c] text-[13px] text-amber-50 hover:from-[#8f3c0c]"
-          >
-            {saving ? <Loader2 size={13} className="animate-spin" /> : null}
-            保存配置
-          </Button>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  {WEB_SEARCH_OPTIONS.map((opt) => {
+                    const selected = webSearchProvider === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setWebSearchProvider(opt.id)}
+                        className={cn(
+                          'rounded-xl border px-3 py-2.5 text-left transition-all',
+                          selected
+                            ? 'border-[#a3450f] bg-[#fdf3dc] shadow-xs ring-1 ring-[#a3450f]/20 dark:border-amber-500 dark:bg-amber-950/45'
+                            : 'border-stone-300/80 bg-white/75 hover:border-stone-400 hover:bg-white dark:border-stone-700/80 dark:bg-stone-800/50'
+                        )}
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className={cn('text-[12.5px] font-semibold', selected ? 'text-[#8a380c] dark:text-amber-300' : 'text-stone-700 dark:text-stone-200')}>
+                            {opt.label}
+                          </span>
+                          {selected && <span className="h-1.5 w-1.5 rounded-full bg-[#a3450f] dark:bg-amber-400" />}
+                        </div>
+                        <div className="mt-1 truncate text-[10.5px] text-stone-400">{opt.hint}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+
+              {/* 双列并排 API Key 卡片 */}
+              <section className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {/* Tavily API Key */}
+                <div className="space-y-2 rounded-xl border border-stone-300/75 bg-white/75 p-3.5 shadow-2xs dark:border-stone-700/80 dark:bg-stone-900/45">
+                  <div className="flex items-center justify-between gap-2 text-[12px]">
+                    <span className="font-semibold text-stone-700 dark:text-stone-200">Tavily API Key</span>
+                    {clearTavilyKey && !tavilyApiKey.trim() ? (
+                      <span className="text-[10.5px] text-amber-700 dark:text-amber-400">保存后清除</span>
+                    ) : hasTavilyKey ? (
+                      <span className="text-[10.5px] text-emerald-700 dark:text-emerald-400">
+                        已配置{tavilyKeyMasked ? ` (${tavilyKeyMasked})` : ' (环境变量)'}
+                      </span>
+                    ) : (
+                      <span className="text-[10.5px] text-stone-400">未配置</span>
+                    )}
+                  </div>
+                  <div className="flex gap-1.5">
+                    <Input
+                      type="password"
+                      value={tavilyApiKey}
+                      onChange={(e) => {
+                        setTavilyApiKey(e.target.value);
+                        if (e.target.value.trim()) setClearTavilyKey(false);
+                      }}
+                      placeholder="tvly-…（留空读 TAVILY_API_KEY）"
+                      className="h-9 min-w-0 flex-1 border-stone-300 bg-white font-mono text-[12px] dark:border-stone-700 dark:bg-stone-800/80"
+                      autoComplete="off"
+                    />
+                    {(tavilyKeyMasked || clearTavilyKey) && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className={cn(
+                          'h-9 shrink-0 gap-1 px-2.5 text-[11.5px]',
+                          clearTavilyKey
+                            ? 'border-amber-400 text-amber-800 dark:border-amber-700 dark:text-amber-300'
+                            : 'border-stone-300 text-stone-600 hover:text-red-700 dark:border-stone-600 dark:text-stone-300 dark:hover:text-red-400'
+                        )}
+                        onClick={() => {
+                          setClearTavilyKey((v) => !v);
+                          setTavilyApiKey('');
+                        }}
+                      >
+                        <Trash2 size={12} />
+                        {clearTavilyKey ? '撤销' : '清除'}
+                      </Button>
+                    )}
+                  </div>
+                  <p className="text-[10.5px] leading-snug text-stone-400">
+                    适合科研检索与网页正文摘要，自动降级模式下优先使用。
+                  </p>
+                </div>
+
+                {/* Brave API Key */}
+                <div className="space-y-2 rounded-xl border border-stone-300/75 bg-white/75 p-3.5 shadow-2xs dark:border-stone-700/80 dark:bg-stone-900/45">
+                  <div className="flex items-center justify-between gap-2 text-[12px]">
+                    <span className="font-semibold text-stone-700 dark:text-stone-200">Brave Search API Key</span>
+                    {clearBraveKey && !braveApiKey.trim() ? (
+                      <span className="text-[10.5px] text-amber-700 dark:text-amber-400">保存后清除</span>
+                    ) : hasBraveKey ? (
+                      <span className="text-[10.5px] text-emerald-700 dark:text-emerald-400">
+                        已配置{braveKeyMasked ? ` (${braveKeyMasked})` : ' (环境变量)'}
+                      </span>
+                    ) : (
+                      <span className="text-[10.5px] text-stone-400">未配置</span>
+                    )}
+                  </div>
+                  <div className="flex gap-1.5">
+                    <Input
+                      type="password"
+                      value={braveApiKey}
+                      onChange={(e) => {
+                        setBraveApiKey(e.target.value);
+                        if (e.target.value.trim()) setClearBraveKey(false);
+                      }}
+                      placeholder="BSA…（留空读 BRAVE_API_KEY）"
+                      className="h-9 min-w-0 flex-1 border-stone-300 bg-white font-mono text-[12px] dark:border-stone-700 dark:bg-stone-800/80"
+                      autoComplete="off"
+                    />
+                    {(braveKeyMasked || clearBraveKey) && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className={cn(
+                          'h-9 shrink-0 gap-1 px-2.5 text-[11.5px]',
+                          clearBraveKey
+                            ? 'border-amber-400 text-amber-800 dark:border-amber-700 dark:text-amber-300'
+                            : 'border-stone-300 text-stone-600 hover:text-red-700 dark:border-stone-600 dark:text-stone-300 dark:hover:text-red-400'
+                        )}
+                        onClick={() => {
+                          setClearBraveKey((v) => !v);
+                          setBraveApiKey('');
+                        }}
+                      >
+                        <Trash2 size={12} />
+                        {clearBraveKey ? '撤销' : '清除'}
+                      </Button>
+                    )}
+                  </div>
+                  <p className="text-[10.5px] leading-snug text-stone-400">
+                    独立网页索引备选通道；web_read 默认直连抽取正文，无需 Key。
+                  </p>
+                </div>
+              </section>
+
+              {/* 搜索连通性测试结果 */}
+              {webSearchTestResult && (
+                <div
+                  className={cn(
+                    'flex items-start gap-2 rounded-xl border px-3 py-2.5 text-[12px] leading-relaxed',
+                    webSearchTestResult.ok
+                      ? 'border-emerald-400/60 bg-emerald-50/80 text-emerald-900 dark:border-emerald-700/50 dark:bg-emerald-950/35 dark:text-emerald-200'
+                      : 'border-red-400/60 bg-red-50/80 text-red-900 dark:border-red-800/50 dark:bg-red-950/35 dark:text-red-200'
+                  )}
+                  role="status"
+                >
+                  {webSearchTestResult.ok ? (
+                    <CheckCircle2 size={15} className="mt-0.5 shrink-0" />
+                  ) : (
+                    <XCircle size={15} className="mt-0.5 shrink-0" />
+                  )}
+                  <div className="min-w-0">
+                    {webSearchTestResult.ok ? (
+                      <>
+                        搜索连通 · {webSearchTestResult.backend || webSearchTestResult.provider} · {webSearchTestResult.latencyMs}ms · 返回 {webSearchTestResult.count} 条
+                        {webSearchTestResult.sampleTitle ? (
+                          <div className="mt-0.5 truncate text-[11px] text-stone-500 dark:text-stone-400">
+                            示例：{webSearchTestResult.sampleTitle}
+                          </div>
+                        ) : null}
+                      </>
+                    ) : (
+                      <>
+                        搜索测试失败 · {webSearchTestResult.provider}
+                        {webSearchTestResult.error ? (
+                          <div className="mt-0.5 break-all text-[11px] text-red-700 dark:text-red-300">{webSearchTestResult.error}</div>
+                        ) : null}
+                      </>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* 固定底栏：左侧对应测试按钮，右侧取消与保存，无需滚动随时可点 */}
+        <DialogFooter className="flex-none flex-row items-center justify-between gap-2 border-t border-stone-300/70 bg-[#fbf8f2] px-5 py-3 dark:border-stone-800 dark:bg-[#1c1814] sm:justify-between">
+          <div>
+            {activeTab === 'llm' ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 gap-1.5 border-stone-300 bg-white text-[12.5px] hover:bg-stone-50 dark:border-stone-700 dark:bg-stone-800"
+                onClick={() => void runTest()}
+                disabled={testing || loading}
+              >
+                {testing ? <Loader2 size={13} className="animate-spin" /> : <PlugZap size={13} className="text-[#a3450f] dark:text-amber-400" />}
+                测试模型连接
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 gap-1.5 border-stone-300 bg-white text-[12.5px] hover:bg-stone-50 dark:border-stone-700 dark:bg-stone-800"
+                onClick={() => void runWebSearchTest()}
+                disabled={testingWebSearch || loading}
+              >
+                {testingWebSearch ? <Loader2 size={13} className="animate-spin" /> : <Search size={13} className="text-[#a3450f] dark:text-amber-400" />}
+                测试搜索连通
+              </Button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => onOpenChange(false)}
+              className="h-8 border-stone-300 bg-white text-[12.5px] dark:border-stone-700 dark:bg-stone-800"
+            >
+              取消
+            </Button>
+            <Button
+              size="sm"
+              onClick={() => void save()}
+              disabled={saving || loading}
+              className="h-8 bg-gradient-to-b from-[#a3481a] to-[#873812] px-4 text-[12.5px] font-medium text-amber-50 shadow-xs hover:from-[#913e15] hover:to-[#752f0e]"
+            >
+              {saving ? <Loader2 size={13} className="mr-1 animate-spin" /> : null}
+              保存配置
+            </Button>
+          </div>
         </DialogFooter>
       </DialogContent>
     </Dialog>

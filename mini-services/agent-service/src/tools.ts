@@ -1,328 +1,45 @@
-// tools.ts — §7 外部检索工具 + eutils 全局串行限速队列（≥380ms 间隔）
-import { getZai } from './llm'
-import { decodeEntities, sleep } from './util'
+// tools.ts — §7 外部检索工具统一门面与注册表（按检索域拆分至 ./tools/* 子模块）
+import {
+  pubmedSearch,
+  pubmedFetch,
+  europepmcSearch,
+  preprintSearch,
+  europepmcFulltext,
+  openalexSearch,
+  openalexCitations,
+} from './tools/literature'
+import {
+  uniprotSearch,
+  ncbiGene,
+  pdbSearch,
+  taxonomySearch,
+  alphafoldLookup,
+  stringInteractions,
+  emdbSearch,
+} from './tools/bio-databases'
+import {
+  clinvarSearch,
+  clinicaltrialsSearch,
+  chemblLookup,
+} from './tools/clinical-chem'
+import { webSearch, webRead } from './tools/web'
 
-const UA = 'SerendipLab/1.0 (research-agent)'
-const FETCH_TIMEOUT_MS = 25_000
+export { fetchWithRetry } from './tools/http'
+export { testWebSearchConnection, extractReadableHtml, type WebSearchTestResult } from './tools/web'
 
-// ---------- 通用网络封装：25s 超时 + UA + 429/5xx 退避重试 1 次 ----------
-async function rawFetch(url: string): Promise<Response> {
-  const ctrl = new AbortController()
-  const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS)
-  try {
-    return await fetch(url, { signal: ctrl.signal, headers: { 'User-Agent': UA } })
-  } finally {
-    clearTimeout(timer)
-  }
+// ---------- 工具注册表（P0：补充标准 JSON Schema 供原生 Tool Calling 使用） ----------
+export type ToolSchema = {
+  name: string
+  description: string
+  parameters: Record<string, unknown>
 }
 
-export async function fetchWithRetry(url: string): Promise<Response> {
-  let res: Response
-  try {
-    res = await rawFetch(url)
-  } catch (e) {
-    // 网络错误 → 重试 1 次
-    await sleep(1500)
-    res = await rawFetch(url)
-    return res
-  }
-  if (res.status === 429 || res.status >= 500) {
-    await sleep(1500)
-    res = await rawFetch(url)
-  }
-  return res
-}
-
-async function getJson(url: string): Promise<any> {
-  const res = await fetchWithRetry(url)
-  if (!res.ok) throw new Error(`HTTP ${res.status} @ ${url.slice(0, 120)}`)
-  return res.json()
-}
-
-async function getText(url: string): Promise<string> {
-  const res = await fetchWithRetry(url)
-  if (!res.ok) throw new Error(`HTTP ${res.status} @ ${url.slice(0, 120)}`)
-  return res.text()
-}
-
-// ---------- eutils 全局串行限速队列（相邻间隔 ≥380ms） ----------
-const EUTILS_MIN_INTERVAL = 380
-let eutilsChain: Promise<unknown> = Promise.resolve()
-let lastEutilsAt = 0
-
-function eutils<T>(fn: () => Promise<T>): Promise<T> {
-  const run = async () => {
-    const wait = Math.max(0, EUTILS_MIN_INTERVAL - (Date.now() - lastEutilsAt))
-    if (wait > 0) await sleep(wait)
-    lastEutilsAt = Date.now()
-    return fn()
-  }
-  const p = eutilsChain.then(run, run)
-  eutilsChain = p.then(
-    () => undefined,
-    () => undefined
-  )
-  return p
-}
-
-const EUTILS = 'https://eutils.ncbi.nlm.nih.gov/entrez/eutils'
-
-// ---------- 工具实现 ----------
-async function pubmedSearch(args: { query: string; max?: number }) {
-  const query = String(args.query || '').trim()
-  if (!query) return { error: '缺少 query 参数' }
-  const max = Math.min(Math.max(Number(args.max) || 8, 1), 20)
-  const es = await eutils(() =>
-    getJson(`${EUTILS}/esearch.fcgi?db=pubmed&retmode=json&retmax=${max}&sort=relevance&term=${encodeURIComponent(query)}`)
-  )
-  const ids: string[] = es?.esearchresult?.idlist || []
-  const total = Number(es?.esearchresult?.count || 0)
-  if (!ids.length) return { tool: 'pubmed_search', query, total: 0, results: [], note: '用 pubmed_fetch 获取摘要' }
-  const sum = await eutils(() => getJson(`${EUTILS}/esummary.fcgi?db=pubmed&retmode=json&id=${ids.join(',')}`))
-  const results = ids.map((pmid) => {
-    const r = sum?.result?.[pmid] || {}
-    return {
-      pmid: String(pmid),
-      title: decodeEntities(String(r.title || '')),
-      journal: r.source || '',
-      year: String(r.pubdate || '').slice(0, 4),
-      firstAuthor: r.sortfirstauthor || (r.authors?.[0]?.name ?? ''),
-    }
-  })
-  return { tool: 'pubmed_search', query, total, results, note: '用 pubmed_fetch 获取摘要' }
-}
-
-async function pubmedFetch(args: { pmids: string[] | string }) {
-  let pmids: string[] = Array.isArray(args.pmids) ? args.pmids : String(args.pmids || '').split(/[,;\s]+/)
-  pmids = pmids.map((s) => String(s).trim()).filter(Boolean).slice(0, 5)
-  if (!pmids.length) return { error: '缺少 pmids 参数（≤5 个）' }
-  const xml = await eutils(() => getText(`${EUTILS}/efetch.fcgi?db=pubmed&retmode=xml&id=${pmids.join(',')}`))
-  const articles: { pmid: string; title: string; abstract: string }[] = []
-  const blocks = xml.match(/<PubmedArticle>[\s\S]*?<\/PubmedArticle>/g) || []
-  for (const b of blocks) {
-    const pmidM = b.match(/<PMID[^>]*>(\d+)<\/PMID>/)
-    const titleM = b.match(/<ArticleTitle[^>]*>([\s\S]*?)<\/ArticleTitle>/)
-    const absParts = [...b.matchAll(/<AbstractText[^>]*>([\s\S]*?)<\/AbstractText>/g)].map((m) => m[1])
-    let abstract = decodeEntities(absParts.join(' ').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim())
-    if (abstract.length > 700) abstract = abstract.slice(0, 700) + '…'
-    articles.push({
-      pmid: pmidM ? pmidM[1] : '',
-      title: decodeEntities(String(titleM?.[1] || '').replace(/<[^>]+>/g, '')),
-      abstract,
-    })
-  }
-  if (!articles.length) return { error: 'efetch 未解析到文章（XML 格式异常或无结果）' }
-  return { articles }
-}
-
-async function europepmcSearch(args: { query: string; max?: number }) {
-  const query = String(args.query || '').trim()
-  if (!query) return { error: '缺少 query 参数' }
-  const max = Math.min(Math.max(Number(args.max) || 8, 1), 20)
-  const j = await getJson(
-    `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(query)}&format=json&pageSize=${max}&resultType=core`
-  )
-  const list = j?.resultList?.result || []
-  const results = list.map((r: any) => ({
-    pmid: r?.pmid ? String(r.pmid) : r?.id ? String(r.id) : '',
-    title: String(r?.title || ''),
-    abstract: String(r?.abstractText || '').slice(0, 600),
-    journal: r?.journalTitle || r?.journal || '',
-    year: String(r?.pubYear || r?.firstPublicationDate || '').slice(0, 4),
-    citations: Number(r?.citedByCount || 0),
-    openAccess: r?.isOpenAccess === 'Y' || r?.isOpenAccess === true,
-  }))
-  return { total: Number(j?.hitCount || 0), results }
-}
-
-async function openalexSearch(args: { query: string; max?: number }) {
-  const query = String(args.query || '').trim()
-  if (!query) return { error: '缺少 query 参数' }
-  const max = Math.min(Math.max(Number(args.max) || 8, 1), 20)
-  const j = await getJson(
-    `https://api.openalex.org/works?search=${encodeURIComponent(query)}&per-page=${max}&mailto=serendip%40example.com&select=id,doi,title,publication_year,cited_by_count,primary_location`
-  )
-  const results = (j?.results || []).map((w: any) => ({
-    title: w?.title || '',
-    year: w?.publication_year || null,
-    citations: w?.cited_by_count || 0,
-    journal: w?.primary_location?.source?.display_name || '',
-    doi: w?.doi || '',
-  }))
-  return { results }
-}
-
-async function uniprotSearch(args: { query: string; max?: number }) {
-  const query = String(args.query || '').trim()
-  if (!query) return { error: '缺少 query 参数' }
-  const max = Math.min(Math.max(Number(args.max) || 5, 1), 10)
-  const j = await getJson(
-    `https://rest.uniprot.org/uniprotkb/search?query=${encodeURIComponent(query)}&format=json&size=${max}&fields=accession,id,protein_name,gene_names,organism_name,cc_function`
-  )
-  const results = (j?.results || []).map((p: any) => {
-    let fn = ''
-    for (const c of p?.comments || []) {
-      if (c?.commentType === 'FUNCTION') {
-        fn = (c?.texts || []).map((t: any) => t?.value || '').join(' ')
-        break
-      }
-    }
-    return {
-      accession: p?.primaryAccession || '',
-      name: p?.proteinDescription?.recommendedName?.fullName?.value || p?.id || '',
-      gene: (p?.genes || []).map((g: any) => g?.geneName?.value).filter(Boolean).join(', '),
-      organism: p?.organism?.scientificName || '',
-      function: String(fn).slice(0, 400),
-    }
-  })
-  return { proteins: results }
-}
-
-async function ncbiGene(args: { term: string; max?: number }) {
-  const term = String(args.term || '').trim()
-  if (!term) return { error: '缺少 term 参数' }
-  const max = Math.min(Math.max(Number(args.max) || 5, 1), 10)
-  const es = await eutils(() =>
-    getJson(`${EUTILS}/esearch.fcgi?db=gene&retmode=json&retmax=${max}&term=${encodeURIComponent(term)}`)
-  )
-  const ids: string[] = es?.esearchresult?.idlist || []
-  if (!ids.length) return { genes: [] }
-  const sum = await eutils(() => getJson(`${EUTILS}/esummary.fcgi?db=gene&retmode=json&id=${ids.join(',')}`))
-  const genes = ids.map((id) => {
-    const r = sum?.result?.[id] || {}
-    return {
-      geneId: String(id),
-      symbol: r.name || '',
-      description: r.description || '',
-      organism: r?.organism?.scientificname || r?.organism?.name || '',
-    }
-  })
-  return { genes }
-}
-
-async function pdbSearch(args: { term: string; max?: number }) {
-  const term = String(args.term || '').trim()
-  if (!term) return { error: '缺少 term 参数' }
-  const max = Math.min(Math.max(Number(args.max) || 5, 1), 10)
-  const q = {
-    query: { type: 'terminal', service: 'text', parameters: { value: term } },
-    return_type: 'entry',
-    request_options: { paginate: { start: 0, rows: max } },
-  }
-  const j = await getJson(`https://search.rcsb.org/rcsbsearch/v2/query?json=${encodeURIComponent(JSON.stringify(q))}`)
-  const total = Number(j?.total_count || 0)
-  const hits = (j?.result_set || []).slice(0, max)
-  const entries: { id: string; title: string }[] = []
-  for (const h of hits.slice(0, 3)) {
-    const id = h?.identifier
-    if (!id) continue
-    let title = ''
-    try {
-      const e = await getJson(`https://data.rcsb.org/rest/v1/core/entry/${id}`)
-      title = e?.rcsb_entry_info?.title || e?.struct?.title || ''
-    } catch {
-      // 失败忽略
-    }
-    entries.push({ id, title })
-  }
-  for (const h of hits.slice(3)) {
-    if (h?.identifier) entries.push({ id: h.identifier, title: '' })
-  }
-  return { total, entries }
-}
-
-async function taxonomySearch(args: { term: string; max?: number }) {
-  const term = String(args.term || '').trim()
-  if (!term) return { error: '缺少 term 参数' }
-  const max = Math.min(Math.max(Number(args.max) || 3, 1), 10)
-  const es = await eutils(() =>
-    getJson(`${EUTILS}/esearch.fcgi?db=taxonomy&retmode=json&retmax=${max}&term=${encodeURIComponent(term)}`)
-  )
-  const ids: string[] = es?.esearchresult?.idlist || []
-  if (!ids.length) return { taxa: [] }
-  const sum = await eutils(() => getJson(`${EUTILS}/esummary.fcgi?db=taxonomy&retmode=json&id=${ids.join(',')}`))
-  const taxa = ids.map((id) => {
-    const r = sum?.result?.[id] || {}
-    return {
-      taxid: String(id),
-      scientificName: r.scientificname || '',
-      commonName: r.commonname || '',
-      rank: r.rank || '',
-      lineage: r.lineage || '',
-    }
-  })
-  return { taxa }
-}
-
-async function clinvarSearch(args: { term: string; max?: number }) {
-  const term = String(args.term || '').trim()
-  if (!term) return { error: '缺少 term 参数' }
-  const max = Math.min(Math.max(Number(args.max) || 5, 1), 10)
-  const es = await eutils(() =>
-    getJson(`${EUTILS}/esearch.fcgi?db=clinvar&retmode=json&retmax=${max}&term=${encodeURIComponent(term)}`)
-  )
-  const ids: string[] = es?.esearchresult?.idlist || []
-  if (!ids.length) return { variants: [] }
-  const sum = await eutils(() => getJson(`${EUTILS}/esummary.fcgi?db=clinvar&retmode=json&id=${ids.join(',')}`))
-  // 尽力映射：字段解析失败就只给 title 列表
-  const variants = ids.map((id) => {
-    const r = sum?.result?.[id] || {}
-    let title = r.title || r.spdi || r.name || ''
-    if (!title) {
-      // clinvar esummary 常见结构: {uid, accession, title: {...}} 或 description 字段
-      title = r?.description || r?.variation_set?.[0]?.name || String(r.accession || id)
-    }
-    return { id: String(id), title: decodeEntities(String(title)) }
-  })
-  return { variants }
-}
-
-async function webSearch(args: { query: string; num?: number; recency_days?: number }) {
-  const query = String(args.query || '').trim()
-  if (!query) return { error: '缺少 query 参数' }
-  const num = Math.min(Math.max(Number(args.num) || 8, 1), 10)
-  const z = await getZai()
-  const items = await z.functions.invoke('web_search', {
-    query,
-    num,
-    ...(args.recency_days ? { recency_days: Number(args.recency_days) } : {}),
-  })
-  const results = (items || []).map((it: any) => ({
-    title: it?.name || '',
-    url: it?.url || '',
-    snippet: String(it?.snippet || '').slice(0, 200),
-    host: it?.host_name || '',
-    date: it?.date || '',
-  }))
-  return { results }
-}
-
-async function webRead(args: { url: string }) {
-  const url = String(args.url || '').trim()
-  if (!/^https?:\/\//i.test(url)) return { error: '非法 URL' }
-  const z = await getZai()
-  const result = await z.functions.invoke('page_reader', { url })
-  const d = result?.data || {}
-  let text = String(d.html || '')
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/\s+/g, ' ')
-    .trim()
-  if (text.length > 1800) text = text.slice(0, 1800) + '…'
-  return { title: d.title || '', url: d.url || url, text }
-}
-
-// ---------- 工具注册表 ----------
 export type ToolSpec = {
   name: string
   params: string
   usage: string
   returns: string
+  parameters: Record<string, unknown>
   run: (args: any) => Promise<unknown>
 }
 
@@ -332,34 +49,136 @@ export const EXTERNAL_TOOLS: ToolSpec[] = [
     params: '{query: string, max?: number=8}',
     usage: '检索 PubMed 文献（标题/期刊/年份/一作）',
     returns: '{total, results:[{pmid,title,journal,year,firstAuthor}]}',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '英文 PubMed 检索式（支持 MeSH/AND/OR）' },
+        max: { type: 'number', description: '返回条数（1-20，默认 8）' },
+      },
+      required: ['query'],
+    },
     run: pubmedSearch,
   },
   {
     name: 'pubmed_fetch',
     params: '{pmids: string[]}（≤5 个）',
-    usage: '获取 PubMed 文章摘要全文（配合 pubmed_search 的 pmid 深读）',
+    usage: '获取 PubMed 文章完整摘要（配合 pubmed_search 的 pmid 深读，单篇最多 3500 字符）',
     returns: '{articles:[{pmid,title,abstract}]}',
+    parameters: {
+      type: 'object',
+      properties: {
+        pmids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'PMID 列表（每次最多 5 个）',
+        },
+      },
+      required: ['pmids'],
+    },
     run: pubmedFetch,
   },
   {
     name: 'europepmc_search',
     params: '{query: string, max?: number=8}',
-    usage: '检索 Europe PMC（含摘要、引用数、开放获取标记）',
-    returns: '{total, results:[{pmid,title,abstract,journal,year,citations,openAccess}]}',
+    usage: '检索 Europe PMC（含完整摘要、PMCID、DOI、引用数、开放获取标记）',
+    returns: '{total, results:[{pmid,pmcid,doi,title,abstract,journal,year,citations,openAccess}]}',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '英文检索词' },
+        max: { type: 'number', description: '返回条数（1-20，默认 8）' },
+      },
+      required: ['query'],
+    },
     run: europepmcSearch,
+  },
+  {
+    name: 'preprint_search',
+    params: '{query: string, max?: number=8, server?: biorxiv|medrxiv}',
+    usage: '检索 bioRxiv / medRxiv 等最新预印本（覆盖 PubMed 尚未收录的前沿突破，按发表日期倒序）',
+    returns: '{total, results:[{preprintId,doi,title,abstract,server,date,firstAuthor,url}]}',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '英文检索词' },
+        max: { type: 'number', description: '返回条数（1-20，默认 8）' },
+        server: {
+          type: 'string',
+          enum: ['biorxiv', 'medrxiv'],
+          description: '可选：限定 bioRxiv 或 medRxiv',
+        },
+      },
+      required: ['query'],
+    },
+    run: preprintSearch,
+  },
+  {
+    name: 'europepmc_fulltext',
+    params: '{pmcid: string, section?: all|results|methods|discussion|intro}',
+    usage: '读取 Europe PMC 开放获取论文全文（可按 results/methods/discussion 精读实验细节与阴性结果）',
+    returns: '{pmcid, title, availableSections, abstract, text}',
+    parameters: {
+      type: 'object',
+      properties: {
+        pmcid: { type: 'string', description: 'PMCID（如 PMC7095418，来自 europepmc_search）' },
+        section: {
+          type: 'string',
+          enum: ['all', 'results', 'methods', 'discussion', 'intro'],
+          description: '可选：优先读取的章节（默认 all）',
+        },
+      },
+      required: ['pmcid'],
+    },
+    run: europepmcFulltext,
   },
   {
     name: 'openalex_search',
     params: '{query: string, max?: number=8}',
-    usage: '检索 OpenAlex（文献热度/引用数，判断领域活跃度）',
-    returns: '{results:[{title,year,citations,journal,doi}]}',
+    usage: '检索 OpenAlex（文献热度/引用数/DOI/OpenAlex ID，判断领域活跃度与经典文献）',
+    returns: '{results:[{openalexId,title,year,citations,journal,doi}]}',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '英文检索词' },
+        max: { type: 'number', description: '返回条数（1-20，默认 8）' },
+      },
+      required: ['query'],
+    },
     run: openalexSearch,
+  },
+  {
+    name: 'openalex_citations',
+    params: '{identifier: string, direction?: cited_by|references|both, max?: number=8}',
+    usage: 'OpenAlex 双向引用追引：按 DOI/OpenAlex ID/标题查高引后续引用论文（验证/反驳）与前序奠基文献',
+    returns: '{anchor, citedBy:[...], references:[...]}',
+    parameters: {
+      type: 'object',
+      properties: {
+        identifier: { type: 'string', description: 'DOI（如 10.1038/...）、OpenAlex ID（如 W2741809807）或论文标题' },
+        direction: {
+          type: 'string',
+          enum: ['cited_by', 'references', 'both'],
+          description: '追引方向：cited_by（后续引用/反驳）、references（前序奠基）或 both（默认）',
+        },
+        max: { type: 'number', description: '每个方向返回条数（1-15，默认 8）' },
+      },
+      required: ['identifier'],
+    },
+    run: openalexCitations,
   },
   {
     name: 'uniprot_search',
     params: '{query: string, max?: number=5}',
     usage: '检索 UniProt 蛋白（功能注释/基因/物种）',
     returns: '{proteins:[{accession,name,gene,organism,function}]}',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '蛋白名、基因名或 UniProt 检索式' },
+        max: { type: 'number', description: '返回条数（1-10，默认 5）' },
+      },
+      required: ['query'],
+    },
     run: uniprotSearch,
   },
   {
@@ -367,6 +186,14 @@ export const EXTERNAL_TOOLS: ToolSpec[] = [
     params: '{term: string, max?: number=5}',
     usage: '检索 NCBI Gene 数据库（基因符号/描述/物种）',
     returns: '{genes:[{geneId,symbol,description,organism}]}',
+    parameters: {
+      type: 'object',
+      properties: {
+        term: { type: 'string', description: '基因检索词（如 TP53 human）' },
+        max: { type: 'number', description: '返回条数（1-10，默认 5）' },
+      },
+      required: ['term'],
+    },
     run: ncbiGene,
   },
   {
@@ -374,6 +201,14 @@ export const EXTERNAL_TOOLS: ToolSpec[] = [
     params: '{term: string, max?: number=5}',
     usage: '检索 RCSB PDB 结构（蛋白三维结构条目）',
     returns: '{total, entries:[{id,title}]}',
+    parameters: {
+      type: 'object',
+      properties: {
+        term: { type: 'string', description: '结构关键词或蛋白名' },
+        max: { type: 'number', description: '返回条数（1-10，默认 5）' },
+      },
+      required: ['term'],
+    },
     run: pdbSearch,
   },
   {
@@ -381,6 +216,14 @@ export const EXTERNAL_TOOLS: ToolSpec[] = [
     params: '{term: string, max?: number=3}',
     usage: '检索 NCBI Taxonomy（物种分类）',
     returns: '{taxa:[{taxid,scientificName,commonName,rank,lineage}]}',
+    parameters: {
+      type: 'object',
+      properties: {
+        term: { type: 'string', description: '物种学名或俗名' },
+        max: { type: 'number', description: '返回条数（1-10，默认 3）' },
+      },
+      required: ['term'],
+    },
     run: taxonomySearch,
   },
   {
@@ -388,37 +231,292 @@ export const EXTERNAL_TOOLS: ToolSpec[] = [
     params: '{term: string, max?: number=5}',
     usage: '检索 ClinVar 临床变异',
     returns: '{variants:[{id,title}]}',
+    parameters: {
+      type: 'object',
+      properties: {
+        term: { type: 'string', description: '基因/疾病/变异检索词' },
+        max: { type: 'number', description: '返回条数（1-10，默认 5）' },
+      },
+      required: ['term'],
+    },
     run: clinvarSearch,
+  },
+  {
+    name: 'clinicaltrials_search',
+    params: '{query: string, status?: string, max?: number=6}',
+    usage: '检索 ClinicalTrials.gov 临床试验（NCT 编号、分期、招募状态、干预措施与主要终点）',
+    returns: '{total, trials:[{nctId,title,status,phases,enrollment,conditions,interventions,primaryOutcomes,url}]}',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '靶点、药物、疾病或 NCT 编号' },
+        status: { type: 'string', description: '可选状态过滤，如 RECRUITING / COMPLETED / TERMINATED' },
+        max: { type: 'number', description: '返回条数（1-15，默认 6）' },
+      },
+      required: ['query'],
+    },
+    run: clinicaltrialsSearch,
+  },
+  {
+    name: 'alphafold_lookup',
+    params: '{uniprot: string}',
+    usage: '查询 AlphaFold DB 蛋白预测结构（平均 pLDDT 置信度、高低置信区比例与 3D 结构入口）',
+    returns: '{uniprot, models:[{entryId,gene,organism,sequenceLength,avgPlddt,fractionVeryHigh,fractionVeryLow,cifUrl,url}]}',
+    parameters: {
+      type: 'object',
+      properties: {
+        uniprot: { type: 'string', description: 'UniProt Accession（如 P04406、Q8TDI8）' },
+      },
+      required: ['uniprot'],
+    },
+    run: alphafoldLookup,
+  },
+  {
+    name: 'string_interactions',
+    params: '{protein: string, species?: number=9606, max?: number=10, min_score?: number=400}',
+    usage: '查询 STRING 蛋白互作网络（高置信度互作伙伴、实验/数据库/共表达分项得分）',
+    returns: '{query, species, interactions:[{proteinA,proteinB,score,experimentalScore,databaseScore,textminingScore,coexpressionScore}], url}',
+    parameters: {
+      type: 'object',
+      properties: {
+        protein: { type: 'string', description: '基因或蛋白名（如 TMC1、PIEZO1）' },
+        species: { type: 'number', description: 'NCBI 物种 TaxID（默认 9606 人类，小鼠 10090）' },
+        max: { type: 'number', description: '返回互作伙伴数（1-20，默认 10）' },
+        min_score: { type: 'number', description: '最低综合得分 150-999（默认 400；高置信 700）' },
+      },
+      required: ['protein'],
+    },
+    run: stringInteractions,
+  },
+  {
+    name: 'emdb_search',
+    params: '{query: string, max?: number=6}',
+    usage: '检索 EMDB 冷冻电镜三维密度图（分辨率 Å、重构方法、样品名、拟合 PDB 与文献 PMID）',
+    returns: '{total, maps:[{emdbId,title,resolution,method,sampleName,fittedPdbs,pmid,releaseDate,url}]}',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '蛋白/复合物关键词或 EMD-xxxx 编号' },
+        max: { type: 'number', description: '返回条数（1-15，默认 6）' },
+      },
+      required: ['query'],
+    },
+    run: emdbSearch,
+  },
+  {
+    name: 'chembl_lookup',
+    params: '{query: string, mode?: "target"|"molecule", max?: number=8}',
+    usage: '查询 ChEMBL 靶点药物机制与高活性小分子探针（IC50/Ki/EC50/Kd nM 值、临床阶段与化学性质）',
+    returns: '{mode, query, targets, mechanisms, bioactivities, molecules, url}',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '靶点名、UniProt Accession、小分子名或 CHEMBLxxxx 编号' },
+        mode: { type: 'string', enum: ['target', 'molecule'], description: '检索模式：target（默认，按靶点查调节剂与活性）或 molecule（按化合物名查）' },
+        max: { type: 'number', description: '返回条数（1-15，默认 8）' },
+      },
+      required: ['query'],
+    },
+    run: chemblLookup,
   },
   {
     name: 'web_search',
     params: '{query: string, num?: number=8, recency_days?: number}',
     usage: '通用 Web 搜索（新闻、数据库外信息、综述入口）',
     returns: '{results:[{title,url,snippet,host,date}]}',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '搜索关键词' },
+        num: { type: 'number', description: '返回条数（1-10，默认 8）' },
+        recency_days: { type: 'number', description: '可选：限定最近 N 天' },
+      },
+      required: ['query'],
+    },
     run: webSearch,
   },
   {
     name: 'web_read',
     params: '{url: string}',
-    usage: '读取网页正文（对搜索结果深读，取前 1800 字符）',
+    usage: '读取网页正文（对搜索结果深读，最多取前 12000 字符；超长自动落盘可分段读取）',
     returns: '{title, url, text}',
+    parameters: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: '完整的 http/https URL' },
+      },
+      required: ['url'],
+    },
     run: webRead,
   },
 ]
+
+export const GRAPH_TOOL_DEFS: ToolSchema[] = [
+  {
+    name: 'add_evidence',
+    description: '把确认的事实/假说/洞见/空白钉上证据墙（不消耗检索步数；同 title 自动更新）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['question', 'hypothesis', 'evidence', 'insight', 'source', 'gap'] },
+        title: { type: 'string', description: '≤60字，具体含对象与关键数值' },
+        content: { type: 'string', description: '≤400字，写清核心事实与出处' },
+        detail: { type: 'string', description: '≤1200字，2-4句向用户解释该证据的含义、与哪个假说相关及重要性' },
+        sourceRef: { type: 'string', description: '可识别编号如 PMID:123456 / DOI:10.x/... / UniProt:P04406 / PDB:6VXX / EMD-12345 / CHEMBL25' },
+        sourceUrl: { type: 'string', description: '原文可点击链接' },
+        tags: { type: 'array', items: { type: 'string' }, description: '最多 6 个短标签' },
+        confidence: { type: 'number', description: '置信度 0-1' },
+      },
+      required: ['kind', 'title', 'content'],
+    },
+  },
+  {
+    name: 'link_evidence',
+    description: '在证据墙上用红绳连接两个节点（不消耗检索步数）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        from: { type: 'string', description: '源节点 id 或标题' },
+        to: { type: 'string', description: '目标节点 id 或标题' },
+        relation: { type: 'string', enum: ['supports', 'contradicts', 'relates', 'derives', 'answers'] },
+        label: { type: 'string', description: '可选短关系说明' },
+      },
+      required: ['from', 'to', 'relation'],
+    },
+  },
+  {
+    name: 'update_evidence',
+    description: '更新已有证据节点的置信度、状态或内容（不消耗检索步数）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: '已有节点标题' },
+        patch: {
+          type: 'object',
+          properties: {
+            confidence: { type: 'number' },
+            content: { type: 'string' },
+            status: { type: 'string', enum: ['new', 'strong', 'weak', 'contradicted'] },
+            tags: { type: 'array', items: { type: 'string' } },
+          },
+        },
+      },
+      required: ['title', 'patch'],
+    },
+  },
+  {
+    name: 'note_gap',
+    description: '记录文献矛盾或未解空白到证据墙（不消耗检索步数）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        question: { type: 'string', description: '待查问题或矛盾点' },
+        why: { type: 'string', description: '为何重要 / 矛盾所在' },
+      },
+      required: ['question', 'why'],
+    },
+  },
+  {
+    name: 'batch_graph_ops',
+    description: '一次性批量提交多条证据节点、关系边、更新或空白记录（推荐在精读完文献后一次性落墙，节省轮次且不消耗检索步数）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        ops: {
+          type: 'array',
+          description: '按顺序执行的图操作列表（最多 20 条）',
+          items: {
+            type: 'object',
+            properties: {
+              op: { type: 'string', enum: ['add_evidence', 'link_evidence', 'update_evidence', 'note_gap'] },
+              kind: { type: 'string', enum: ['question', 'hypothesis', 'evidence', 'insight', 'source', 'gap'] },
+              title: { type: 'string' },
+              content: { type: 'string' },
+              detail: { type: 'string' },
+              sourceRef: { type: 'string' },
+              sourceUrl: { type: 'string' },
+              tags: { type: 'array', items: { type: 'string' } },
+              confidence: { type: 'number' },
+              from: { type: 'string' },
+              to: { type: 'string' },
+              relation: { type: 'string', enum: ['supports', 'contradicts', 'relates', 'derives', 'answers'] },
+              label: { type: 'string' },
+              patch: { type: 'object' },
+              question: { type: 'string' },
+              why: { type: 'string' },
+            },
+            required: ['op'],
+          },
+        },
+      },
+      required: ['ops'],
+    },
+  },
+  {
+    name: 'read_artifact',
+    description: '分段读取被截断并落盘的超长工具观察内容（不消耗检索步数）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        artifactId: { type: 'string', description: '工具返回的 artifactId（如 art_xxxxxxxxxxxx）' },
+        offset: { type: 'number', description: '起始字符偏移量（默认 0）' },
+        limit: { type: 'number', description: '本次读取字符数（默认 4000，最大 8000）' },
+      },
+      required: ['artifactId'],
+    },
+  },
+  {
+    name: 'ask_user',
+    description: '向用户询问只有 ta 知道的私有背景或数据约束（会暂停调查等待回复，不消耗预算）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        question: { type: 'string', description: '清晰具体的问题' },
+        context: { type: 'string', description: '为何需要这条信息' },
+      },
+      required: ['question'],
+    },
+  },
+  {
+    name: 'finish_task',
+    description: '结束当前调查任务并提交小结（所有关键事实应先落到证据墙）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        summary: { type: 'string', description: '写清获得了什么证据、支持/动摇了什么假说、留下什么疑问' },
+      },
+      required: ['summary'],
+    },
+  },
+]
+
+export function getAllToolDefs(includeGraph = true, graphOnly = false): ToolSchema[] {
+  const ext: ToolSchema[] = EXTERNAL_TOOLS.map((t) => ({
+    name: t.name,
+    description: `${t.usage}。返回：${t.returns}`,
+    parameters: t.parameters,
+  }))
+  if (graphOnly) {
+    return GRAPH_TOOL_DEFS.filter((t) => t.name !== 'ask_user')
+  }
+  return includeGraph ? [...ext, ...GRAPH_TOOL_DEFS] : ext
+}
 
 export function findExternalTool(name: string): ToolSpec | undefined {
   return EXTERNAL_TOOLS.find((t) => t.name === name)
 }
 
-/** 生成 investigator 提示词中的工具文档 */
+/** 生成 investigator 提示词中的工具文档（用于文本 JSON 降级模式） */
 export function toolsDoc(includeGraph: boolean): string {
   const lines = EXTERNAL_TOOLS.map((t) => `- ${t.name} | 参数 ${t.params} | 用途：${t.usage} | 返回：${t.returns}`)
   if (includeGraph) {
     lines.push(
-      '- add_evidence | 参数 {kind: question/hypothesis/evidence/insight/source/gap, title(≤60字), content(≤400字), detail?(≤1200字，2-4句向用户解释该证据的含义与重要性), sourceUrl?(原文链接), sourceRef?(可识别格式如 PMID:123456 / DOI:10.x / UniProt:P04406), tags?, confidence?(0-1)} | 用途：把确认的事实/假说/洞见钉上证据墙（detail+sourceRef 会在卡片详情中展示并支持点击打开原文） | 返回：{ok, nodeId}',
-      '- link_evidence | 参数 {from: 节点id或标题, to: 节点id或标题, relation: supports/contradicts/relates/derives/answers, label?} | 用途：连接证据与假说/问题 | 返回：{ok} 或 {error, candidates}',
-      '- update_evidence | 参数 {title, patch:{confidence?, content?, status?, tags?}} | 用途：更新已有证据 | 返回：{ok}',
-      '- note_gap | 参数 {question, why} | 用途：记录未解之谜/空白 | 返回：{ok, nodeId}',
+      '- add_evidence | 参数 {kind: question/hypothesis/evidence/insight/source/gap, title(≤60字), content(≤400字), detail?(≤1200字，2-4句向用户解释该证据的含义与重要性), sourceUrl?(原文链接), sourceRef?(可识别格式如 PMID:123456 / DOI:10.x / UniProt:P04406), tags?, confidence?(0-1)} | 用途：把确认的事实/假说/洞见钉上证据墙（不消耗检索步数） | 返回：{ok, nodeId}',
+      '- link_evidence | 参数 {from: 节点id或标题, to: 节点id或标题, relation: supports/contradicts/relates/derives/answers, label?} | 用途：连接证据与假说/问题（不消耗检索步数） | 返回：{ok} 或 {error, candidates}',
+      '- update_evidence | 参数 {title, patch:{confidence?, content?, status?, tags?}} | 用途：更新已有证据（不消耗检索步数） | 返回：{ok}',
+      '- note_gap | 参数 {question, why} | 用途：记录未解之谜/空白（不消耗检索步数） | 返回：{ok, nodeId}',
+      '- batch_graph_ops | 参数 {ops:[{op:add_evidence|link_evidence|update_evidence|note_gap, ...}]} | 用途：一次性批量落墙与建边（推荐，不消耗检索步数） | 返回：{ok, results}',
+      '- read_artifact | 参数 {artifactId, offset?:0, limit?:4000} | 用途：分段读取被截断落盘的超长工具观察（不消耗检索步数） | 返回：{artifactId, content, hasMore}',
       '- ask_user | 参数 {question, context?} | 用途：向用户要只有 ta 知道的信息（调查暂停等待） | 返回：{ok, question}',
       '- finish_task | 参数 {summary} | 用途：结束当前任务并总结 | 返回：{ok}'
     )

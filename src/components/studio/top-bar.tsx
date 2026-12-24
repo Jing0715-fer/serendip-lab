@@ -1,23 +1,29 @@
 'use client';
 
 // top-bar.tsx — 顶栏：品牌 / 会话 / Agent 状态与控制 / 简报导出 / 明暗切换
-import { useState, useSyncExternalStore } from 'react';
+import { useRef, useState, useSyncExternalStore } from 'react';
 import { useTheme } from 'next-themes';
 import { toast } from 'sonner';
 import {
   ChevronDown,
+  ClipboardCopy,
+  ClipboardList,
   Download,
   FilePlus2,
+  FileText,
   FlaskConical,
   Loader2,
   Moon,
   Pause,
   Play,
   Plus,
+  Presentation,
+  Radar,
   Settings2,
   Square,
   Sun,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -32,7 +38,14 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { LogoMark } from './logo';
 import { LlmSettingsDialog } from './llm-settings-dialog';
+import { BriefPreviewDialog } from './brief-preview-dialog';
+import { LiteratureWatchDialog } from './literature-watch-dialog';
 import { useStudio, isAgentWorking, fmtElapsed } from '@/store/studio';
+import {
+  buildLabMeetingMarpMarkdown,
+  downloadExperimentSopMarkdown,
+  downloadLabMeetingMarpMarkdown,
+} from '@/lib/lab-export';
 import { PHASE_LABEL } from '@/lib/types';
 import type { AgentStatus } from '@/lib/types';
 
@@ -63,14 +76,22 @@ export function TopBar() {
   const createSession = useStudio((s) => s.createSession);
   const deleteSession = useStudio((s) => s.deleteSession);
   const loadSession = useStudio((s) => s.loadSession);
+  const importSession = useStudio((s) => s.importSession);
   const control = useStudio((s) => s.control);
   const setResearchDialog = useStudio((s) => s.setResearchDialog);
   const nodes = useStudio((s) => s.nodes);
-  const narrative = useStudio((s) => s.narrative);
+  const edges = useStudio((s) => s.edges);
+  const messages = useStudio((s) => s.messages);
   const questions = useStudio((s) => s.questions);
+  const plan = useStudio((s) => s.plan);
+  const narrative = useStudio((s) => s.narrative);
+  const directions = useStudio((s) => s.directions);
   const { theme, setTheme } = useTheme();
   const [creating, setCreating] = useState(false);
   const [llmSettingsOpen, setLlmSettingsOpen] = useState(false);
+  const [briefOpen, setBriefOpen] = useState(false);
+  const [watchOpen, setWatchOpen] = useState(false);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
   // next-themes：SSR 时 theme 为 undefined，挂载后才能按真实主题渲染图标（防水合不匹配）
   // useSyncExternalStore 的 server/client 快照差 = 无副作用的「已挂载」探针
   const themeMounted = useSyncExternalStore(
@@ -82,59 +103,52 @@ export function TopBar() {
   const working = isAgentWorking(session?.status);
   const paused = session?.status === 'paused' || session?.status === 'interrupted';
   const awaiting = session?.status === 'awaiting_user';
-  const canResearch = !!session && !working && !awaiting && session.status !== 'paused';
+  const canResearch = !!session && !working && !awaiting && !paused;
 
   const elapsed = stats?.elapsedMs ?? 0;
+  const totalTokens = (stats?.inputTokens ?? 0) + (stats?.outputTokens ?? 0);
 
-  function exportBrief() {
+  const exportSnapshotJson = () => {
     if (!session) return;
-    const lines: string[] = [];
-    lines.push(`# ${session.title} · 调查简报`);
-    lines.push('');
-    lines.push(`> 由 Serendip Lab（生物科研灵感侦探）生成 · ${new Date().toLocaleString('zh-CN')}`);
-    lines.push('');
-    if (narrative.trim()) {
-      lines.push('## 案情综述');
-      lines.push('');
-      lines.push(narrative);
-      lines.push('');
-    }
-    if (questions.length) {
-      lines.push('## 值得进一步研究的问题');
-      lines.push('');
-      const sorted = [...questions].sort((a, b) =>
-        Number(b.recommended) - Number(a.recommended) ||
-        (b.scores.novelty + b.scores.feasibility + b.scores.impact) -
-        (a.scores.novelty + a.scores.feasibility + a.scores.impact)
-      );
-      sorted.forEach((q, i) => {
-        lines.push(
-          `${i + 1}. ${q.text}${q.recommended ? ' ⭐ 推荐深挖' : ''}`
-        );
-        lines.push(
-          `   - 新颖性 ${q.scores.novelty}/5 · 可行性 ${q.scores.feasibility}/5 · 影响力 ${q.scores.impact}/5`
-        );
-        if (q.rationale) lines.push(`   - 理由：${q.rationale}`);
-      });
-      lines.push('');
-    }
-    if (nodes.length) {
-      lines.push('## 证据墙档案');
-      lines.push('');
-      for (const n of nodes) {
-        const src = n.sourceRef ? `（${n.sourceRef}）` : n.sourceUrl ? `（${n.sourceUrl}）` : '';
-        lines.push(`- **[${n.kind}]** ${n.title} — ${n.content}${src}`);
-      }
-    }
-    const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+    const payload = {
+      format: 'serendip-lab-snapshot',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      session,
+      nodes,
+      edges,
+      messages,
+      questions,
+      plan,
+      narrative,
+      directions,
+      stats,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
+    const safe = session.title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 48) || 'case';
     a.href = url;
-    a.download = `Serendip简报-${session.title.slice(0, 24)}.md`;
+    a.download = `Serendip案件-${safe}.serendip.json`;
     a.click();
     URL.revokeObjectURL(url);
-    toast.success('简报已下载');
-  }
+    toast.success('已导出案件快照 JSON');
+  };
+
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const created = await importSession(parsed);
+      toast.success(`已导入案件「${created.title}」`);
+    } catch (err) {
+      toast.error(`导入失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
 
   return (
     <header className="z-30 flex items-center gap-2 border-b border-stone-300/70 bg-[#f7f4ee]/95 px-3 py-2 backdrop-blur dark:border-stone-800 dark:bg-[#171411]/95 sm:gap-3 sm:px-4">
@@ -206,6 +220,20 @@ export function TopBar() {
             <FilePlus2 size={14} />
             载入示例案件（线粒体之谜）
           </DropdownMenuItem>
+          <DropdownMenuSeparator />
+          {session && (
+            <DropdownMenuItem onClick={exportSnapshotJson} className="gap-2 text-[13px]">
+              <Download size={14} />
+              导出当前案件快照 (.json)
+            </DropdownMenuItem>
+          )}
+          <DropdownMenuItem
+            onClick={() => importInputRef.current?.click()}
+            className="gap-2 text-[13px]"
+          >
+            <Upload size={14} />
+            导入案件快照 (.json)
+          </DropdownMenuItem>
           {session && sessions.length > 0 && (
             <DropdownMenuItem
               onClick={() => {
@@ -238,6 +266,14 @@ export function TopBar() {
                   {stats.stepsUsed}/{stats.maxSteps} · {fmtElapsed(elapsed)}
                 </span>
               </div>
+            )}
+            {totalTokens > 0 && (
+              <span
+                title={`累计 Token：输入 ${(stats?.inputTokens ?? 0).toLocaleString()} / 输出 ${(stats?.outputTokens ?? 0).toLocaleString()}`}
+                className="rounded bg-stone-200/70 px-1.5 py-0.5 text-[10px] tabular-nums text-stone-600 dark:bg-stone-800 dark:text-stone-400"
+              >
+                {totalTokens >= 1000 ? `${(totalTokens / 1000).toFixed(1)}k` : totalTokens} tok
+              </span>
             )}
           </div>
         )}
@@ -273,29 +309,132 @@ export function TopBar() {
         )}
         {paused && (
           <>
-            <Button size="sm" variant="outline" className="h-8 gap-1 border-stone-300 text-[13px]" onClick={() => void control('resume').catch((e) => toast.error(e.message))}>
+            <Button
+              size="sm"
+              className="h-8 gap-1.5 bg-gradient-to-b from-[#a3481a] to-[#873812] text-[13px] font-medium text-amber-50 shadow-sm hover:from-[#913e15] hover:to-[#752f0e]"
+              onClick={() => void control('resume').catch((e) => toast.error(e.message))}
+            >
               <Play size={14} />
-              <span className="hidden sm:inline">继续</span>
+              <span className="hidden sm:inline">继续调查</span>
             </Button>
-            <Button size="sm" variant="outline" className="h-8 gap-1 border-stone-300 text-[13px] text-red-700" onClick={() => void control('stop').catch((e) => toast.error(e.message))}>
+            <Button size="sm" variant="outline" className="h-8 gap-1 border-stone-300 bg-white/70 text-[13px] text-red-700 hover:bg-red-50 dark:border-stone-700 dark:bg-stone-900/60" onClick={() => void control('stop').catch((e) => toast.error(e.message))}>
               <Square size={13} />
               <span className="hidden sm:inline">终止</span>
             </Button>
           </>
         )}
 
-        {/* 简报导出 */}
+        {/* 案卷一键追新（近 30 天 PubMed + bioRxiv 文献增量雷达） */}
+        <Button
+          size="sm"
+          variant="outline"
+          className="h-8 gap-1 border-amber-300/80 bg-amber-50/70 text-[13px] text-amber-900 hover:bg-amber-100/80 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-300"
+          onClick={() => setWatchOpen(true)}
+          disabled={!session}
+          title="案卷一键追新：检索近 30 天 PubMed 与 bioRxiv 新文献并自动去重"
+        >
+          <Radar size={14} />
+          <span className="hidden lg:inline">追新</span>
+        </Button>
+
+        {/* HTML 简报预览与多格式科研导出 */}
         <Button
           size="sm"
           variant="outline"
           className="h-8 gap-1 border-stone-300 text-[13px]"
-          onClick={exportBrief}
+          onClick={() => setBriefOpen(true)}
           disabled={!session || (!narrative && nodes.length === 0)}
-          title="导出 Markdown 调查简报"
+          title="预览与下载 HTML 调查简报"
         >
-          <Download size={14} />
+          <FileText size={14} />
           <span className="hidden lg:inline">简报</span>
         </Button>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-8 gap-1 border-stone-300 text-[13px]"
+              disabled={!session || (!narrative && nodes.length === 0 && !directions)}
+              title="导出待执行实验记录单 (SOP)、组会 Marp 提纲或案件快照"
+            >
+              <Download size={13.5} />
+              <span className="hidden xl:inline">导出</span>
+              <ChevronDown size={12} className="opacity-60" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-60 border-stone-300 bg-[#fdfaf1] dark:border-stone-700 dark:bg-stone-900">
+            <DropdownMenuLabel className="text-xs tracking-wider text-stone-500">科研交付物导出</DropdownMenuLabel>
+            <DropdownMenuItem
+              disabled={!directions}
+              onClick={() => {
+                if (!directions || !session) return;
+                const res = downloadExperimentSopMarkdown({
+                  sessionTitle: session.title,
+                  directions,
+                  onlyActionable: true,
+                });
+                toast.success(
+                  res.includedAllFallback
+                    ? `所有实验已结项，已导出全量 ${res.totalCount} 项实验记录单 (.md)`
+                    : `已导出 ${res.actionableCount} 项待执行/进行中实验记录单 (SOP .md)`
+                );
+              }}
+              className="gap-2 text-[12.5px]"
+            >
+              <ClipboardList size={14} className="text-emerald-700 dark:text-emerald-400" />
+              <span>待执行实验记录单 (SOP .md)</span>
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              disabled={!session || (!narrative && nodes.length === 0)}
+              onClick={() => {
+                if (!session) return;
+                downloadLabMeetingMarpMarkdown({
+                  sessionTitle: session.title,
+                  nodes,
+                  edges,
+                  narrative,
+                  directions,
+                });
+                toast.success('已导出组会汇报提纲 (.marp.md)');
+              }}
+              className="gap-2 text-[12.5px]"
+            >
+              <Presentation size={14} className="text-amber-800 dark:text-amber-400" />
+              <span>组会汇报提纲 (.marp.md)</span>
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              disabled={!session || (!narrative && nodes.length === 0)}
+              onClick={() => {
+                if (!session) return;
+                const md = buildLabMeetingMarpMarkdown({
+                  sessionTitle: session.title,
+                  nodes,
+                  edges,
+                  narrative,
+                  directions,
+                });
+                void navigator.clipboard
+                  .writeText(md)
+                  .then(() => toast.success('已复制组会汇报 Marp 提纲到剪贴板'))
+                  .catch(() => toast.error('复制失败'));
+              }}
+              className="gap-2 text-[12.5px]"
+            >
+              <ClipboardCopy size={14} className="text-stone-600 dark:text-stone-300" />
+              <span>复制组会汇报提纲 (Markdown)</span>
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onClick={() => setBriefOpen(true)} className="gap-2 text-[12.5px]">
+              <FileText size={14} />
+              <span>预览 / 下载 HTML 简报</span>
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={exportSnapshotJson} className="gap-2 text-[12.5px]">
+              <Download size={14} />
+              <span>案件完整快照 (.serendip.json)</span>
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
 
         {/* LLM 设置 */}
         <Button
@@ -320,7 +459,16 @@ export function TopBar() {
         </Button>
       </div>
 
+      <input
+        ref={importInputRef}
+        type="file"
+        accept=".json,application/json"
+        onChange={(e) => void handleImportFile(e)}
+        className="hidden"
+      />
       <LlmSettingsDialog open={llmSettingsOpen} onOpenChange={setLlmSettingsOpen} />
+      <BriefPreviewDialog open={briefOpen} onOpenChange={setBriefOpen} />
+      <LiteratureWatchDialog open={watchOpen} onOpenChange={setWatchOpen} />
     </header>
   );
 }

@@ -44,6 +44,8 @@
 }
 
 :root {
+  --font-geist-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", sans-serif;
+  --font-geist-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace;
   --radius: 0.625rem;
   --background: oklch(1 0 0);
   --foreground: oklch(0.145 0 0);
@@ -126,101 +128,75 @@
    契约：docs/ARCHITECTURE.md §10.3 —— 全程禁用 indigo / blue
    ===================================================================== */
 
-/* ---------- 软木板外框：深胡桃木 + 木纹 + 内阴影 ---------- */
+/* ---------- 软木板外框：纤细胡桃木边框 + 轻内阴影 ---------- */
 .corkboard-frame {
   position: absolute;
   inset: 0;
-  padding: 10px;
-  border-radius: 10px;
-  background:
-    repeating-linear-gradient(
-      93deg,
-      rgba(0, 0, 0, 0.11) 0 2px,
-      rgba(255, 235, 200, 0.04) 2px 4px,
-      transparent 4px 9px
-    ),
-    linear-gradient(180deg, #6a4f33 0%, #4a3521 46%, #38281a 100%);
+  padding: 6px;
+  border-radius: 12px;
+  background: linear-gradient(180deg, #6b5239 0%, #4e3a27 52%, #3d2d1d 100%);
   box-shadow:
-    inset 0 0 0 1px rgba(255, 235, 200, 0.16),
-    inset 0 0 0 2px rgba(28, 17, 6, 0.6),
-    0 12px 32px rgba(38, 24, 8, 0.32);
+    inset 0 0 0 1px rgba(255, 240, 214, 0.14),
+    0 8px 24px rgba(42, 28, 12, 0.18);
   overflow: hidden;
 }
 
 .dark .corkboard-frame {
-  background:
-    repeating-linear-gradient(
-      93deg,
-      rgba(0, 0, 0, 0.16) 0 2px,
-      rgba(255, 235, 200, 0.03) 2px 4px,
-      transparent 4px 9px
-    ),
-    linear-gradient(180deg, #453422 0%, #312415 46%, #221809 100%);
+  background: linear-gradient(180deg, #3c2f21 0%, #2a2016 52%, #1e160e 100%);
 }
 
-/* ---------- 软木板面：细密噪点 + 软木颗粒 + vignette ---------- */
+/* ---------- 软木板面：高性能暖亚麻/软木底色 + 细腻点阵（去除高开销全屏噪点渐变） ---------- */
 .corkboard {
   position: relative;
   width: 100%;
   height: 100%;
-  border-radius: 4px;
+  border-radius: 7px;
   overflow: hidden;
-  background-color: #b8996e;
+  background-color: #d2be9e;
   background-image:
-    repeating-radial-gradient(circle at 17% 28%, rgba(122, 88, 50, 0.16) 0 1.1px, transparent 1.1px 3.6px),
-    repeating-radial-gradient(circle at 68% 62%, rgba(255, 236, 200, 0.14) 0 1px, transparent 1px 4.2px),
-    repeating-radial-gradient(circle at 41% 81%, rgba(96, 66, 34, 0.15) 0 1.2px, transparent 1.2px 4.8px),
-    repeating-radial-gradient(circle at 83% 12%, rgba(133, 98, 58, 0.13) 0 1px, transparent 1px 3.9px),
-    repeating-radial-gradient(circle at 29% 55%, rgba(160, 122, 76, 0.12) 0 1px, transparent 1px 5.3px),
-    repeating-linear-gradient(97deg, rgba(112, 80, 44, 0.055) 0 2px, transparent 2px 6px),
-    repeating-linear-gradient(2deg, rgba(255, 240, 210, 0.05) 0 2px, transparent 2px 7px),
-    radial-gradient(ellipse at 50% 40%, #c8ab84 0%, #b8996e 72%, #a98a5d 100%);
-  /* 轻微 vignette：画在板面自身（inset 阴影天然位于内容之下，卡片保持清晰） */
+    radial-gradient(rgba(96, 68, 36, 0.16) 1px, transparent 1px),
+    radial-gradient(ellipse at 50% 42%, #dfd0b6 0%, #cfb996 74%, #c2aa84 100%);
+  background-size: 22px 22px, 100% 100%;
   box-shadow:
-    inset 0 0 86px rgba(62, 40, 16, 0.36),
-    inset 0 0 20px rgba(62, 40, 16, 0.22);
+    inset 0 0 48px rgba(68, 46, 20, 0.22),
+    inset 0 0 10px rgba(68, 46, 20, 0.14);
 }
 
 .dark .corkboard {
-  background-color: #2c231b;
+  background-color: #261f18;
   background-image:
-    repeating-radial-gradient(circle at 17% 28%, rgba(226, 184, 128, 0.1) 0 1.1px, transparent 1.1px 3.6px),
-    repeating-radial-gradient(circle at 68% 62%, rgba(0, 0, 0, 0.22) 0 1px, transparent 1px 4.2px),
-    repeating-radial-gradient(circle at 41% 81%, rgba(140, 104, 64, 0.14) 0 1.2px, transparent 1.2px 4.8px),
-    repeating-radial-gradient(circle at 83% 12%, rgba(180, 140, 92, 0.1) 0 1px, transparent 1px 3.9px),
-    repeating-radial-gradient(circle at 29% 55%, rgba(0, 0, 0, 0.18) 0 1px, transparent 1px 5.3px),
-    repeating-linear-gradient(97deg, rgba(0, 0, 0, 0.12) 0 2px, transparent 2px 6px),
-    repeating-linear-gradient(2deg, rgba(200, 160, 110, 0.045) 0 2px, transparent 2px 7px),
-    radial-gradient(ellipse at 50% 40%, #3a2f24 0%, #2c231b 72%, #241c15 100%);
+    radial-gradient(rgba(218, 186, 140, 0.11) 1px, transparent 1px),
+    radial-gradient(ellipse at 50% 42%, #322920 0%, #261f18 74%, #1e1812 100%);
+  background-size: 22px 22px, 100% 100%;
   box-shadow:
-    inset 0 0 96px rgba(0, 0, 0, 0.5),
-    inset 0 0 24px rgba(0, 0, 0, 0.35);
+    inset 0 0 64px rgba(0, 0, 0, 0.45),
+    inset 0 0 14px rgba(0, 0, 0, 0.3);
 }
 
-/* ---------- 图钉：径向渐变圆点 + 微投影（顶部中央） ---------- */
+/* ---------- 图钉：钉在卡片顶部中央边缘，与红绳两端精准衔接 ---------- */
 .ev-pin {
   position: absolute;
-  top: 4px;
+  top: -4px;
   left: 50%;
   width: 11px;
   height: 11px;
   margin-left: -5.5px;
   border-radius: 9999px;
-  z-index: 3;
+  z-index: 4;
   box-shadow:
-    0 2.5px 3px rgba(40, 24, 8, 0.5),
-    inset 0 -1.5px 2px rgba(30, 16, 4, 0.4),
-    inset 0 1px 1px rgba(255, 255, 255, 0.38);
+    0 2.5px 4px rgba(40, 24, 8, 0.45),
+    inset 0 -1.5px 2px rgba(30, 16, 4, 0.35),
+    inset 0 1px 1px rgba(255, 255, 255, 0.45);
 }
 .ev-pin::after {
   content: '';
   position: absolute;
-  left: 2.6px;
-  top: 1.9px;
+  left: 2.5px;
+  top: 1.8px;
   width: 3px;
   height: 3px;
   border-radius: 9999px;
-  background: rgba(255, 255, 255, 0.55);
+  background: rgba(255, 255, 255, 0.65);
 }
 .ev-pin--red { background: radial-gradient(circle at 38% 32%, #e4796c, #b91c1c 58%, #7f1d1d); }
 .ev-pin--copper { background: radial-gradient(circle at 38% 32%, #eab57f, #b0733c 58%, #7c4a1e); }
@@ -228,34 +204,41 @@
 .ev-pin--brass { background: radial-gradient(circle at 38% 32%, #f2d38c, #c99a3a 58%, #8a6a1c); }
 .ev-pin--gray { background: radial-gradient(circle at 38% 32%, #d4cfc6, #8f8b84 58%, #5d5a54); }
 
-/* ---------- 卡片通用：纸质感 + 微旋转 + hover 回正 ---------- */
+/* ---------- 卡片通用：清晰纸质卡片 + 柔和微倾角 + 高帧率 hover ---------- */
 .ev-node {
   position: relative;
+  contain: layout style;
 }
 .ev-card {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  width: 210px;
-  max-height: 132px;
-  overflow: hidden;
-  padding: 9px 11px 7px;
-  border-radius: 2px;
+  gap: 5px;
+  width: 224px;
+  max-height: 138px;
+  overflow: visible;
+  padding: 12px 12px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(94, 68, 36, 0.16);
   box-shadow:
-    0 7px 16px rgba(60, 42, 18, 0.38),
-    inset 0 1px 0 rgba(255, 252, 240, 0.5),
-    inset 0 -2px 0 rgba(96, 66, 28, 0.12);
+    0 5px 14px rgba(52, 36, 16, 0.24),
+    0 1px 2px rgba(52, 36, 16, 0.14),
+    inset 0 1px 0 rgba(255, 253, 245, 0.65);
   transform: rotate(var(--tilt, 0deg));
-  transform-origin: 50% 8%;
-  transition: transform 0.16s ease, box-shadow 0.16s ease;
+  transform-origin: 50% 4%;
+  transition: transform 0.15s ease, box-shadow 0.15s ease, opacity 0.18s ease;
+  contain: layout style;
+}
+.ev-card.is-dimmed {
+  opacity: 0.22;
 }
 .ev-card:hover {
-  transform: rotate(0deg) scale(1.02);
+  transform: rotate(0deg) translateY(-1px) scale(1.015);
+  opacity: 1;
   box-shadow:
-    0 12px 26px rgba(60, 42, 18, 0.5),
-    inset 0 1px 0 rgba(255, 252, 240, 0.5),
-    inset 0 -2px 0 rgba(96, 66, 28, 0.12);
+    0 10px 24px rgba(52, 36, 16, 0.32),
+    0 2px 5px rgba(52, 36, 16, 0.16),
+    inset 0 1px 0 rgba(255, 253, 245, 0.7);
 }
 /* 纸张细纹理（叠在内容之下、不影响可读性） */
 .ev-card::before {
@@ -266,6 +249,17 @@
   background:
     repeating-linear-gradient(0deg, rgba(120, 90, 45, 0.03) 0 1px, transparent 1px 3px),
     repeating-linear-gradient(90deg, rgba(120, 90, 45, 0.02) 0 1px, transparent 1px 4px);
+}
+/* 高密度大画布（>= 35 卡）降级昂贵纹理与多层阴影，保持 60fps 拖拽与缩放 */
+.corkboard.is-large-board .ev-card {
+  box-shadow: 0 2px 6px rgba(52, 36, 16, 0.2);
+  transition: opacity 0.12s ease;
+}
+.corkboard.is-large-board .ev-card:hover {
+  box-shadow: 0 5px 12px rgba(52, 36, 16, 0.28);
+}
+.corkboard.is-large-board .ev-card::before {
+  display: none;
 }
 
 /* 六种卡片配色（§10.3） */
@@ -422,14 +416,14 @@
   color: #b45309;
   filter: drop-shadow(0 1px 1px rgba(60, 42, 18, 0.4));
 }
-/* 右下角淡水印（戏剧感） */
+/* 右下角淡水印（收在卡片内边距里，不溢出圆角外框） */
 .ev-card__watermark {
   position: absolute;
-  right: -5px;
-  bottom: -7px;
-  width: 54px;
-  height: 54px;
-  opacity: 0.075;
+  right: 4px;
+  bottom: 2px;
+  width: 44px;
+  height: 44px;
+  opacity: 0.06;
   pointer-events: none;
 }
 

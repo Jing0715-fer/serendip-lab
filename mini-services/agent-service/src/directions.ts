@@ -5,6 +5,8 @@
 import { broadcast } from './emitter'
 import {
   getSessionRow,
+  getBudget,
+  saveBudget,
   listNodes,
   listEdges,
   listQuestions,
@@ -17,6 +19,7 @@ import {
 } from './db'
 import { llmJson } from './llm'
 import { DIRECTIONS_PROMPT } from './prompts'
+import { verifySourceRef } from './source-registry'
 
 const running = new Set<string>()
 
@@ -110,9 +113,10 @@ function strArray(v: unknown, cap: number, maxLen: number): string[] {
     .filter(Boolean)
 }
 
-function normalizeDirections(raw: any): ResearchDirections {
+function normalizeDirections(raw: any, sessionId: string): { result: ResearchDirections; unverifiedDropped: number } {
   const dirsIn = Array.isArray(raw?.directions) ? raw.directions : []
   const directions: ResearchDirection[] = []
+  let unverifiedDropped = 0
   for (const d of dirsIn.slice(0, 4)) {
     if (!d || typeof d !== 'object') continue
     const title = String(d.title ?? '').trim().slice(0, 60)
@@ -129,7 +133,7 @@ function normalizeDirections(raw: any): ResearchDirections {
           }))
       : []
     const litIn = Array.isArray(d.literature) ? d.literature : []
-    const literature = litIn
+    const parsedLit = litIn
       .map((l: any) => {
         if (typeof l === 'string') return { ref: l.trim().slice(0, 80) }
         if (l && typeof l === 'object') {
@@ -139,7 +143,32 @@ function normalizeDirections(raw: any): ResearchDirections {
         return null
       })
       .filter((l: any): l is { ref: string; note?: string } => !!l)
-      .slice(0, 6)
+
+    // P1 引用防幻觉校验：对照 VerifiedSourceRegistry 过滤未检索过的编造引用
+    const verifiedLit: { ref: string; note?: string }[] = []
+    for (const item of parsedLit) {
+      const check = verifySourceRef(sessionId, item.ref)
+      if (check.verified) {
+        verifiedLit.push({ ...item, ref: check.canonicalRef || item.ref })
+      } else {
+        unverifiedDropped++
+      }
+    }
+    const literature = verifiedLit.slice(0, 6)
+
+    const matrixRaw = Array.isArray(planRaw.experiment_matrix ?? planRaw.experimentMatrix)
+      ? (planRaw.experiment_matrix ?? planRaw.experimentMatrix)
+      : []
+    const experimentMatrix = matrixRaw
+      .filter((r: any) => r && typeof r === 'object' && String(r.hypothesis ?? '').trim())
+      .slice(0, 4)
+      .map((r: any) => ({
+        hypothesis: String(r.hypothesis ?? '').trim().slice(0, 160),
+        assay: String(r.assay ?? '').trim().slice(0, 180),
+        controls: String(r.controls ?? '').trim().slice(0, 180),
+        readout: String(r.readout ?? '').trim().slice(0, 160),
+        falsification: String(r.falsification ?? '').trim().slice(0, 180),
+      }))
 
     directions.push({
       title,
@@ -157,14 +186,18 @@ function normalizeDirections(raw: any): ResearchDirections {
         methods: strArray(planRaw.methods, 8, 80),
         expectedOutcome: String(planRaw.expected_outcome ?? planRaw.expectedOutcome ?? '').trim().slice(0, 400),
         ...(planRaw.risks ? { risks: String(planRaw.risks).trim().slice(0, 300) } : {}),
+        ...(experimentMatrix.length ? { experimentMatrix } : {}),
       },
       literature,
     })
   }
   return {
-    generatedAt: Date.now(),
-    ...(raw?.summary ? { summary: String(raw.summary).trim().slice(0, 300) } : {}),
-    directions,
+    result: {
+      generatedAt: Date.now(),
+      ...(raw?.summary ? { summary: String(raw.summary).trim().slice(0, 300) } : {}),
+      directions,
+    },
+    unverifiedDropped,
   }
 }
 
@@ -188,16 +221,27 @@ export async function generateDirections(sessionId: string): Promise<{ ok: boole
     const started = Date.now()
     try {
       insertActivity(sessionId, { type: 'notice', summary: '首席战略顾问开始审阅证据链，提炼深研方向…' })
-      const out = await llmJson(DIRECTIONS_PROMPT, briefing, undefined, { face: 'synthesizer' })
+      const out = await llmJson(DIRECTIONS_PROMPT, briefing, undefined, {
+        face: 'synthesizer',
+        onUsage: (u) => {
+          const inp = Number(u.inputTokens || 0)
+          const outTok = Number(u.outputTokens || 0)
+          if (inp <= 0 && outTok <= 0) return
+          const b = getBudget(sessionId)
+          b.inputTokens = (b.inputTokens || 0) + inp
+          b.outputTokens = (b.outputTokens || 0) + outTok
+          saveBudget(sessionId, b)
+        },
+      })
       if (!out.ok) throw new Error(out.error)
-      const dirs = normalizeDirections(out.value)
+      const { result: dirs, unverifiedDropped } = normalizeDirections(out.value, sessionId)
       if (!dirs.directions.length) throw new Error('模型未返回有效的深研方向')
 
       saveDirections(sessionId, dirs)
       touchSession(sessionId)
       insertActivity(sessionId, {
         type: 'notice',
-        summary: `深研方向已生成：${dirs.directions.length} 个方向 · ${Math.round((Date.now() - started) / 1000)}s`,
+        summary: `深研方向已生成：${dirs.directions.length} 个方向${unverifiedDropped ? `（已过滤 ${unverifiedDropped} 条未核实引用）` : ''} · ${Math.round((Date.now() - started) / 1000)}s`,
         ok: true,
       })
       const msg = insertMessage(sessionId, {

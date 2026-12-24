@@ -1,15 +1,11 @@
-// llm.ts — 统一 LLM 调用封装（§6.5 → Task 11 升级）
+// llm.ts — 统一 LLM 调用封装（P0 升级：原生多轮 Tool Calling + Anthropic /v1/messages + Prompt Caching + Structured JSON）
 //
-// 两条通道：
-//  1) builtin（z-ai 网关）：z-ai-web-dev-sdk，支持 thinking 参数（R1 式长链推理）
-//  2) 自定义 OpenAI 兼容供应商：直连 fetch /chat/completions（参照 pdb-tracker-web-v5
-//     的 openai-compat-adapter：目录驱动的 baseURL / 认证头 / 模型）
+// 三条通道：
+//  1) builtin（z-ai 网关）：z-ai-web-dev-sdk，支持 thinking 参数（R1 式长链推理），调查走文本 ReAct
+//  2) Anthropic 原生通道（/v1/messages）：支持原生 Tool Calling、Prompt Caching（ephemeral 断点）、Extended Thinking
+//  3) OpenAI 兼容通道（/chat/completions）：支持原生多轮 Tool Calling（parallel_tool_calls）、json_object、缓存命中统计与推理参数透传
 //
-// thinking 按 agent 面孔独立开关（设置持久化，PUT 后热生效）：
-//  - 规划师/调查员/综合师默认开启（推理密集）
-//  - 访谈者默认关闭（对话延迟优先）
 // 空响应/异常 → 退避重试；429 限流 → 长退避。
-import ZAI from 'z-ai-web-dev-sdk'
 import { extractJson, sleep } from './util'
 import {
   getLlmSettings,
@@ -18,16 +14,73 @@ import {
   resolveBaseUrl,
   type AgentFace,
   type ProviderModel,
+  type ProviderProfile,
 } from './llm-config'
+import type { ToolSchema } from './tools'
 
 let zai: any = null
+let zaiUnavailable = false
 
 export async function getZai() {
-  zai ??= await ZAI.create()
+  if (zai) return zai
+  const mod: any = await import('z-ai-web-dev-sdk')
+  const ZAI = mod?.default ?? mod
+  zai = await ZAI.create()
   return zai
 }
 
-export type LlmOpts = { face?: AgentFace }
+/** 尝试获取 z-ai SDK 实例；无 SDK 或非沙箱环境时静默返回 null，不阻塞其他通道 */
+export async function tryGetZai(): Promise<any | null> {
+  if (zai) return zai
+  if (zaiUnavailable) return null
+  try {
+    return await getZai()
+  } catch {
+    zaiUnavailable = true
+    return null
+  }
+}
+
+export type LlmOpts = {
+  face?: AgentFace
+  /** 仅用于 JSON 输出面孔（Planner / Interviewer / Synthesizer / Directions） */
+  jsonMode?: boolean
+  onUsage?: (usage: LlmUsage) => void
+}
+
+export type LlmToolCall = {
+  id: string
+  name: string
+  arguments: Record<string, any>
+}
+
+export type LlmMessage =
+  | { role: 'system'; content: string }
+  | { role: 'user'; content: string }
+  | { role: 'assistant'; content: string; toolCalls?: LlmToolCall[] }
+  | { role: 'tool'; toolCallId: string; name: string; content: string }
+
+export type LlmUsage = {
+  inputTokens?: number
+  outputTokens?: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
+}
+
+export type LlmTurnResult = {
+  content: string
+  toolCalls: LlmToolCall[]
+  reasoning?: string
+  usage?: LlmUsage
+}
+
+export type LlmMessagesOpts = {
+  face?: AgentFace
+  tools?: ToolSchema[]
+  jsonMode?: boolean
+  maxTokens?: number
+  onUsage?: (usage: LlmUsage) => void
+}
 
 /** 面孔 → thinking 开关（设置驱动，缺省兜底） */
 function thinkingFor(face: AgentFace | undefined): boolean {
@@ -35,48 +88,159 @@ function thinkingFor(face: AgentFace | undefined): boolean {
   return s.thinking[face ?? 'interviewer'] ?? false
 }
 
-/** 自定义供应商：OpenAI 兼容直连 */
-async function llmOnceCustom(
-  systemPrompt: string,
-  userPrompt: string,
-  face: AgentFace | undefined
-): Promise<string> {
+/** 面孔 → 模型覆盖（若未单独设置则回退到全局主模型 / 供应商默认模型） */
+function modelFor(face: AgentFace | undefined, fallback: string): string {
   const s = getLlmSettings()
-  const profile = findProvider(s.providerId)
-  if (!profile || profile.id === 'builtin') throw new Error('LLM 配置无效：未知供应商')
+  const override = face ? s.faceModels?.[face]?.trim() : ''
+  return override || s.model || fallback
+}
 
-  const apiKey = resolveApiKey(profile, s)
-  if (!apiKey && !profile.keyless) {
-    throw new Error(`未配置 ${profile.displayName} 的 API Key（设置面板或环境变量 ${profile.apiKeyEnv}）`)
+/** 识别 Anthropic 原生协议端点（/v1/messages） */
+function isAnthropicProvider(profile: ProviderProfile, base: string): boolean {
+  return profile.id === 'anthropic' || /api\.anthropic\.com/i.test(base)
+}
+
+/** 当前配置是否支持原生多轮 Tool Calling（非 builtin 通道默认开启，运行时遇不支持自动降级） */
+export function supportsNativeToolCalling(): boolean {
+  const s = getLlmSettings()
+  return s.providerId !== 'builtin'
+}
+
+/** 判断错误是否属于“端点/模型不支持原生 tools 参数”，便于运行时无感降级回文本 ReAct */
+export function isToolCallingUnsupportedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err)
+  return /API 40[04]|API 422/i.test(msg) && /tool|function|parallel_tool_calls|not support|unsupported|unrecognized/i.test(msg)
+}
+
+/** 安全解析工具参数 JSON（兼容已解析对象或带格式瑕疵的 JSON 字符串） */
+function parseToolArgs(raw: unknown): Record<string, any> {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, any>
+  if (typeof raw !== 'string' || !raw.trim()) return {}
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  } catch {
+    const fallback = extractJson<Record<string, any>>(raw)
+    return fallback && typeof fallback === 'object' && !Array.isArray(fallback) ? fallback : {}
   }
-  const base = resolveBaseUrl(profile, s)
-  if (!base) throw new Error(`未配置 ${profile.displayName} 的 Base URL`)
+}
 
-  const authHeader = profile.authHeader ?? 'Authorization'
-  const authPrefix = profile.authPrefix ?? 'Bearer '
+/** ---------- 通道 A：Anthropic 原生 /v1/messages（含 Prompt Caching + Tool Use + Extended Thinking） ---------- */
+async function llmMessagesAnthropic(
+  profile: ProviderProfile,
+  apiKey: string,
+  base: string,
+  model: string,
+  temperature: number | null,
+  messages: LlmMessage[],
+  opts?: LlmMessagesOpts
+): Promise<LlmTurnResult> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    [authHeader]: `${authPrefix}${apiKey}`,
+    'x-api-key': apiKey,
+    'anthropic-version': '2023-06-01',
     ...(profile.extraHeaders ?? {}),
   }
 
-  const body: Record<string, unknown> = {
-    model: s.model || profile.defaultModel,
-    messages: [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: userPrompt },
-    ],
-    stream: false,
-  }
-  if (s.temperature != null) body.temperature = s.temperature
-  // DeepSeek R1 等推理模型由服务端原生推理；非内置网关不透传 thinking 参数
-  void face
+  // 1) 提取 system 消息并打上 ephemeral Prompt Caching 断点
+  const sysParts = messages.filter((m) => m.role === 'system').map((m) => m.content).filter(Boolean)
+  const systemBlocks = sysParts.length
+    ? [{ type: 'text', text: sysParts.join('\n\n'), cache_control: { type: 'ephemeral' } }]
+    : undefined
 
-  // 单次调用硬超时 120s（防挂死驱动循环）
+  // 2) 转换多轮消息：连续的 tool 结果合并为单条 user(tool_result[]) 消息
+  const anthMessages: Array<{ role: 'user' | 'assistant'; content: any[] }> = []
+  for (const m of messages) {
+    if (m.role === 'system') continue
+    if (m.role === 'user') {
+      const prev = anthMessages[anthMessages.length - 1]
+      if (prev && prev.role === 'user') {
+        prev.content.push({ type: 'text', text: m.content })
+      } else {
+        anthMessages.push({ role: 'user', content: [{ type: 'text', text: m.content }] })
+      }
+      continue
+    }
+    if (m.role === 'assistant') {
+      const blocks: any[] = []
+      if (m.content && m.content.trim()) {
+        blocks.push({ type: 'text', text: m.content })
+      }
+      if (m.toolCalls?.length) {
+        for (const tc of m.toolCalls) {
+          blocks.push({
+            type: 'tool_use',
+            id: tc.id,
+            name: tc.name,
+            input: tc.arguments || {},
+          })
+        }
+      }
+      if (!blocks.length) blocks.push({ type: 'text', text: '...' })
+      anthMessages.push({ role: 'assistant', content: blocks })
+      continue
+    }
+    if (m.role === 'tool') {
+      const block = {
+        type: 'tool_result',
+        tool_use_id: m.toolCallId,
+        content: m.content,
+      }
+      const prev = anthMessages[anthMessages.length - 1]
+      if (prev && prev.role === 'user') {
+        prev.content.push(block)
+      } else {
+        anthMessages.push({ role: 'user', content: [block] })
+      }
+    }
+  }
+
+  // 对话超过 2 轮时，在最后一条 user 消息的最后一个块加缓存断点（增量复用前缀）
+  if (anthMessages.length >= 3) {
+    for (let i = anthMessages.length - 1; i >= 0; i--) {
+      if (anthMessages[i].role === 'user' && anthMessages[i].content.length > 0) {
+        const lastBlock = anthMessages[i].content[anthMessages[i].content.length - 1]
+        if (lastBlock && typeof lastBlock === 'object') {
+          lastBlock.cache_control = { type: 'ephemeral' }
+        }
+        break
+      }
+    }
+  }
+
+  // 3) 转换 tools，并在最后一个 tool 定义上打缓存断点
+  const tools = opts?.tools?.length
+    ? opts.tools.map((t, idx) => ({
+        name: t.name,
+        description: t.description,
+        input_schema: t.parameters,
+        ...(idx === opts.tools!.length - 1 ? { cache_control: { type: 'ephemeral' } } : {}),
+      }))
+    : undefined
+
+  // 4) Extended Thinking：仅对支持 thinking 的 Claude 3.7/4 系列按面孔开关启用
+  const enableThinking =
+    thinkingFor(opts?.face) && /claude-(?:3-7|sonnet-4|opus-4|haiku-4|4)/i.test(model)
+  const maxTokens = opts?.maxTokens ?? (enableThinking ? 8192 : 4096)
+
+  const body: Record<string, unknown> = {
+    model,
+    max_tokens: maxTokens,
+    messages: anthMessages,
+  }
+  if (systemBlocks) body.system = systemBlocks
+  if (tools) body.tools = tools
+  if (enableThinking) {
+    body.thinking = { type: 'enabled', budget_tokens: Math.min(4096, Math.floor(maxTokens / 2)) }
+  } else if (temperature != null) {
+    // Anthropic 规范：启用 thinking 时不允许传 temperature
+    body.temperature = Math.min(1, Math.max(0, temperature))
+  }
+
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), 120_000)
   try {
-    const resp = await fetch(`${base}/chat/completions`, {
+    const resp = await fetch(`${base}/messages`, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
@@ -87,7 +251,37 @@ async function llmOnceCustom(
       throw new Error(`API ${resp.status}: ${errText.slice(0, 300)}`)
     }
     const json: any = await resp.json()
-    return json.choices?.[0]?.message?.content ?? ''
+    const blocks: any[] = Array.isArray(json?.content) ? json.content : []
+    const textParts: string[] = []
+    const reasoningParts: string[] = []
+    const toolCalls: LlmToolCall[] = []
+
+    for (const b of blocks) {
+      if (b?.type === 'text' && typeof b.text === 'string') {
+        textParts.push(b.text)
+      } else if (b?.type === 'thinking' && typeof b.thinking === 'string') {
+        reasoningParts.push(b.thinking)
+      } else if (b?.type === 'tool_use' && typeof b.name === 'string') {
+        toolCalls.push({
+          id: String(b.id || `tc_${toolCalls.length + 1}`),
+          name: b.name,
+          arguments: parseToolArgs(b.input),
+        })
+      }
+    }
+
+    const u = json?.usage || {}
+    return {
+      content: textParts.join('\n').trim(),
+      toolCalls,
+      reasoning: reasoningParts.join('\n').trim() || undefined,
+      usage: {
+        inputTokens: u.input_tokens,
+        outputTokens: u.output_tokens,
+        cacheReadTokens: u.cache_read_input_tokens,
+        cacheWriteTokens: u.cache_creation_input_tokens,
+      },
+    }
   } catch (e: any) {
     if (e?.name === 'AbortError') throw new Error('LLM 请求超时（120s）')
     throw e
@@ -96,51 +290,228 @@ async function llmOnceCustom(
   }
 }
 
-/** 底层单次调用（按配置分流） */
-async function llmOnce(systemPrompt: string, userPrompt: string, opts?: LlmOpts): Promise<string> {
-  const s = getLlmSettings()
-  if (s.providerId !== 'builtin') {
-    return llmOnceCustom(systemPrompt, userPrompt, opts?.face)
+/** ---------- 通道 B：OpenAI 兼容 /chat/completions（多轮 + 并行 Tool Calling + JSON Mode） ---------- */
+async function llmMessagesOpenAI(
+  profile: ProviderProfile,
+  apiKey: string,
+  base: string,
+  model: string,
+  temperature: number | null,
+  messages: LlmMessage[],
+  opts?: LlmMessagesOpts
+): Promise<LlmTurnResult> {
+  const authHeader = profile.authHeader ?? 'Authorization'
+  const authPrefix = profile.authPrefix ?? 'Bearer '
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(apiKey ? { [authHeader]: `${authPrefix}${apiKey}` } : {}),
+    ...(profile.extraHeaders ?? {}),
   }
-  // builtin：z-ai 网关（系统提示按 SDK 约定走 assistant 角色）
-  const z = await getZai()
-  const completion = await z.chat.completions.create({
-    messages: [
-      { role: 'assistant', content: systemPrompt },
-      { role: 'user', content: userPrompt },
-    ],
-    thinking: { type: thinkingFor(opts?.face) ? 'enabled' : 'disabled' },
-    ...(s.temperature != null ? { temperature: s.temperature } : {}),
+
+  const wireMessages = messages.map((m) => {
+    if (m.role === 'tool') {
+      return {
+        role: 'tool',
+        tool_call_id: m.toolCallId,
+        name: m.name,
+        content: m.content,
+      }
+    }
+    if (m.role === 'assistant' && m.toolCalls?.length) {
+      return {
+        role: 'assistant',
+        content: m.content || null,
+        tool_calls: m.toolCalls.map((tc) => ({
+          id: tc.id,
+          type: 'function',
+          function: {
+            name: tc.name,
+            arguments: JSON.stringify(tc.arguments || {}),
+          },
+        })),
+      }
+    }
+    return { role: m.role, content: m.content }
   })
-  return completion.choices[0]?.message?.content ?? ''
+
+  const buildBody = (useJsonMode: boolean, useParallelFlag: boolean): Record<string, unknown> => {
+    const body: Record<string, unknown> = {
+      model,
+      messages: wireMessages,
+      stream: false,
+    }
+    if (opts?.maxTokens) body.max_tokens = opts.maxTokens
+
+    // OpenAI o1/o3/o4/gpt-5 推理模型不支持自定义 temperature，且可透传 reasoning_effort
+    const isOpenAiReasoning = /^(?:o[134](?:-|$)|gpt-5)/i.test(model)
+    if (isOpenAiReasoning && thinkingFor(opts?.face)) {
+      body.reasoning_effort = 'medium'
+    } else if (temperature != null && !isOpenAiReasoning) {
+      body.temperature = temperature
+    }
+
+    if (opts?.tools?.length) {
+      body.tools = opts.tools.map((t) => ({
+        type: 'function',
+        function: {
+          name: t.name,
+          description: t.description,
+          parameters: t.parameters,
+        },
+      }))
+      body.tool_choice = 'auto'
+      if (useParallelFlag) body.parallel_tool_calls = true
+    } else if (useJsonMode) {
+      body.response_format = { type: 'json_object' }
+    }
+    return body
+  }
+
+  const send = async (body: Record<string, unknown>) => {
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), 120_000)
+    try {
+      const resp = await fetch(`${base}/chat/completions`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: ctrl.signal,
+      })
+      if (!resp.ok) {
+        const errText = await resp.text().catch(() => resp.statusText)
+        throw new Error(`API ${resp.status}: ${errText.slice(0, 300)}`)
+      }
+      return await resp.json()
+    } catch (e: any) {
+      if (e?.name === 'AbortError') throw new Error('LLM 请求超时（120s）')
+      throw e
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  let json: any
+  try {
+    json = await send(buildBody(!!opts?.jsonMode, true))
+  } catch (e: any) {
+    const msg = e instanceof Error ? e.message : String(e)
+    // 部分 OpenAI 兼容端点不支持 response_format 或 parallel_tool_calls → 自动去掉后重试一次
+    if (/API 400|API 422/i.test(msg) && /response_format|parallel_tool_calls/i.test(msg)) {
+      json = await send(buildBody(false, false))
+    } else {
+      throw e
+    }
+  }
+
+  const msgObj = json?.choices?.[0]?.message || {}
+  const content = typeof msgObj.content === 'string' ? msgObj.content : ''
+  const reasoning =
+    typeof msgObj.reasoning_content === 'string'
+      ? msgObj.reasoning_content
+      : typeof msgObj.reasoning === 'string'
+        ? msgObj.reasoning
+        : undefined
+  const rawToolCalls: any[] = Array.isArray(msgObj.tool_calls) ? msgObj.tool_calls : []
+  const toolCalls: LlmToolCall[] = rawToolCalls
+    .filter((tc) => tc?.function?.name)
+    .map((tc, idx) => ({
+      id: String(tc.id || `tc_${Date.now()}_${idx}`),
+      name: String(tc.function.name),
+      arguments: parseToolArgs(tc.function.arguments),
+    }))
+
+  const u = json?.usage || {}
+  return {
+    content,
+    toolCalls,
+    reasoning,
+    usage: {
+      inputTokens: u.prompt_tokens,
+      outputTokens: u.completion_tokens,
+      cacheReadTokens: u.prompt_tokens_details?.cached_tokens ?? u.prompt_cache_hit_tokens,
+    },
+  }
 }
 
-/** 带重试的 LLM 调用：指数退避，共 2 次重试；返回体为空视为失败；429 限流用更长退避 */
-export async function llm(systemPrompt: string, userPrompt: string, opts?: LlmOpts): Promise<string> {
+/** 底层多轮单次调用（按供应商自动分流 Anthropic / OpenAI 兼容 / builtin） */
+async function llmMessagesOnce(messages: LlmMessage[], opts?: LlmMessagesOpts): Promise<LlmTurnResult> {
+  const s = getLlmSettings()
+  if (s.providerId === 'builtin') {
+    const z = await getZai()
+    const mapped = messages.map((m) => {
+      if (m.role === 'system') return { role: 'assistant', content: m.content }
+      if (m.role === 'tool') return { role: 'user', content: `[TOOL:${m.name}] ${m.content}` }
+      return { role: m.role, content: m.content }
+    })
+    const completion = await z.chat.completions.create({
+      messages: mapped,
+      thinking: { type: thinkingFor(opts?.face) ? 'enabled' : 'disabled' },
+      ...(s.temperature != null ? { temperature: s.temperature } : {}),
+    })
+    return {
+      content: completion.choices[0]?.message?.content ?? '',
+      toolCalls: [],
+    }
+  }
+
+  const profile = findProvider(s.providerId)
+  if (!profile) throw new Error('LLM 配置无效：未知供应商')
+
+  const apiKey = resolveApiKey(profile, s)
+  if (!apiKey && !profile.keyless) {
+    throw new Error(`未配置 ${profile.displayName} 的 API Key（设置面板或环境变量 ${profile.apiKeyEnv}）`)
+  }
+  const base = resolveBaseUrl(profile, s)
+  if (!base) throw new Error(`未配置 ${profile.displayName} 的 Base URL`)
+  const model = modelFor(opts?.face, profile.defaultModel)
+
+  if (isAnthropicProvider(profile, base)) {
+    return llmMessagesAnthropic(profile, apiKey, base, model, s.temperature, messages, opts)
+  }
+  return llmMessagesOpenAI(profile, apiKey, base, model, s.temperature, messages, opts)
+}
+
+/** 带重试的多轮 LLM 调用（支持原生 Tool Calling；429 限流长退避） */
+export async function llmMessages(messages: LlmMessage[], opts?: LlmMessagesOpts): Promise<LlmTurnResult> {
   const delays = [0, 1000, 3000]
   let lastErr: unknown = null
   let attempt = 0
   for (const d of delays) {
     if (d > 0) {
-      // 上一轮错误若为 429 限流 → 改用长退避（5s / 15s）
       const is429 = lastErr instanceof Error && /429|too many requests/i.test(lastErr.message)
       await sleep(is429 ? (attempt === 1 ? 5000 : 15000) : d)
     }
     try {
-      const out = await llmOnce(systemPrompt, userPrompt, opts)
-      if (out && out.trim()) return out
+      const out = await llmMessagesOnce(messages, opts)
+      if ((out.content && out.content.trim()) || out.toolCalls.length > 0) {
+        if (out.usage && opts?.onUsage) opts.onUsage(out.usage)
+        return out
+      }
       lastErr = new Error('empty completion')
     } catch (e) {
       lastErr = e
+      // 若端点明确不支持 tools 参数，直接抛给上层做协议降级，不浪费重试
+      if (opts?.tools?.length && isToolCallingUnsupportedError(e)) throw e
     }
     attempt++
   }
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr))
 }
 
+/** 单轮文本调用（兼容既有接口：自动走 Anthropic / OpenAI / builtin 分流） */
+export async function llm(systemPrompt: string, userPrompt: string, opts?: LlmOpts): Promise<string> {
+  const res = await llmMessages(
+    [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ],
+    { face: opts?.face, jsonMode: opts?.jsonMode, onUsage: opts?.onUsage }
+  )
+  return res.content
+}
+
 /**
- * LLM + JSON 提取 + 失败重试（Reflexion：错误信息回灌重试 2 次；Task 12 加固）
- * 返回 null 表示彻底失败
+ * LLM + JSON 提取 + 失败重试（Reflexion：错误信息回灌重试 2 次；P0 开启 jsonMode 兜底）
  */
 export async function llmJson<T = any>(
   systemPrompt: string,
@@ -148,9 +519,10 @@ export async function llmJson<T = any>(
   onLlmCall?: () => void,
   opts?: LlmOpts
 ): Promise<{ ok: true; value: T } | { ok: false; error: string }> {
+  const jsonOpts: LlmOpts = { ...opts, jsonMode: opts?.jsonMode ?? true }
   let raw = ''
   try {
-    raw = await llm(systemPrompt, userPrompt, opts)
+    raw = await llm(systemPrompt, userPrompt, jsonOpts)
   } catch (e) {
     return { ok: false, error: `LLM 调用失败: ${e instanceof Error ? e.message : String(e)}` }
   }
@@ -162,11 +534,11 @@ export async function llmJson<T = any>(
   // 解析失败 → 附加错误信息重试（最多 2 次）
   for (let attempt = 1; attempt <= 2; attempt++) {
     const retryPrompt =
-    userPrompt +
-    `\n\n【重要】你的上一次输出无法解析为 JSON（原文开头 300 字符如下）：\n${raw.slice(0, 300)}\n请重新输出严格 JSON（无代码块、无多余文本、字符串内不要出现裸换行、不要出现尾随逗号）。`
+      userPrompt +
+      `\n\n【重要】你的上一次输出无法解析为 JSON（原文开头 300 字符如下）：\n${raw.slice(0, 300)}\n请重新输出严格 JSON（无代码块、无多余文本、字符串内不要出现裸换行、不要出现尾随逗号）。`
 
     try {
-      const raw2 = await llm(systemPrompt, retryPrompt, opts)
+      const raw2 = await llm(systemPrompt, retryPrompt, jsonOpts)
       onLlmCall?.()
       parsed = extractJson<T>(raw2)
       if (parsed) return { ok: true, value: parsed }
@@ -185,7 +557,14 @@ export async function testLlmConnection(): Promise<{ ok: boolean; latencyMs: num
   const profile = findProvider(s.providerId)
   const model = s.model || profile?.defaultModel || '(default)'
   try {
-    const out = await llmOnce('你是连接测试助手。', '请原样回复两个字符: OK', { face: 'interviewer' })
+    const res = await llmMessagesOnce(
+      [
+        { role: 'system', content: '你是连接测试助手。' },
+        { role: 'user', content: '请原样回复两个字符: OK' },
+      ],
+      { face: 'interviewer', maxTokens: 32 }
+    )
+    const out = res.content
     return {
       ok: !!(out && out.trim()),
       latencyMs: Date.now() - t0,

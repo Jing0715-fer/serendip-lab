@@ -8,8 +8,8 @@ export function now(): number {
   return Date.now()
 }
 
-/** JSON.stringify 后若超长则截断（默认 1600 chars，§6.2 observation 截断） */
-export function truncObs(obj: unknown, max = 1600): string {
+/** JSON.stringify 后若超长则截断（P0 升级：默认上限提升至 6000 chars，保留更多证据细节） */
+export function truncObs(obj: unknown, max = 6000): string {
   let s: string
   try {
     s = typeof obj === 'string' ? obj : JSON.stringify(obj)

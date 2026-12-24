@@ -248,6 +248,15 @@ export function findProvider(id: string): ProviderProfile | undefined {
 
 export type AgentFace = 'interviewer' | 'planner' | 'investigator' | 'synthesizer'
 
+export type WebSearchProvider = 'auto' | 'tavily' | 'brave' | 'zai'
+
+export type WebSearchSettings = {
+  /** auto：按已配置 Key 自动降级 Tavily → Brave → z-ai SDK */
+  provider: WebSearchProvider
+  tavilyApiKey: string
+  braveApiKey: string
+}
+
 export type LlmSettings = {
   providerId: string
   model: string
@@ -255,8 +264,18 @@ export type LlmSettings = {
   baseUrlOverride: string
   /** 采样温度（null = 用供应商默认） */
   temperature: number | null
-  /** R1 式长链推理 · 按 agent 面孔独立开关（仅内置网关生效） */
+  /** 长链推理 · 按 agent 面孔独立开关 */
   thinking: Record<AgentFace, boolean>
+  /** 分角色模型覆盖（空字符串 = 跟随主模型） */
+  faceModels: Partial<Record<AgentFace, string>>
+  /** 可插拔 Web 搜索配置（支持 Tavily / Brave / z-ai SDK，环境变量兜底） */
+  webSearch: WebSearchSettings
+}
+
+const DEFAULT_WEB_SEARCH: WebSearchSettings = {
+  provider: 'auto',
+  tavilyApiKey: '',
+  braveApiKey: '',
 }
 
 const DEFAULT_SETTINGS: LlmSettings = {
@@ -266,6 +285,8 @@ const DEFAULT_SETTINGS: LlmSettings = {
   baseUrlOverride: '',
   temperature: null,
   thinking: { interviewer: false, planner: true, investigator: true, synthesizer: true },
+  faceModels: {},
+  webSearch: { ...DEFAULT_WEB_SEARCH },
 }
 
 let cached: LlmSettings | null = null
@@ -282,13 +303,15 @@ export function getLlmSettings(): LlmSettings {
         ...DEFAULT_SETTINGS,
         ...parsed,
         thinking: { ...DEFAULT_SETTINGS.thinking, ...(parsed.thinking ?? {}) },
+        faceModels: { ...(parsed.faceModels ?? {}) },
+        webSearch: { ...DEFAULT_WEB_SEARCH, ...(parsed.webSearch ?? {}) },
       }
       return cached
     }
   } catch (e) {
     console.error('[llm-config] read settings failed:', e)
   }
-  cached = { ...DEFAULT_SETTINGS }
+  cached = { ...DEFAULT_SETTINGS, faceModels: {}, webSearch: { ...DEFAULT_WEB_SEARCH } }
   return cached
 }
 
@@ -298,6 +321,8 @@ export function saveLlmSettings(next: Partial<LlmSettings>): LlmSettings {
     ...cur,
     ...next,
     thinking: { ...cur.thinking, ...(next.thinking ?? {}) },
+    faceModels: { ...(cur.faceModels ?? {}), ...(next.faceModels ?? {}) },
+    webSearch: { ...cur.webSearch, ...(next.webSearch ?? {}) },
   }
   // model 归一：空 → 供应商默认
   const profile = findProvider(merged.providerId)
@@ -308,18 +333,48 @@ export function saveLlmSettings(next: Partial<LlmSettings>): LlmSettings {
     [JSON.stringify(merged)]
   )
   cached = merged
-  console.log(`[llm-config] saved: provider=${merged.providerId} model=${merged.model || '(default)'} thinking=${Object.entries(merged.thinking).filter(([, v]) => v).map(([k]) => k).join('/') || 'off'}`)
+  console.log(`[llm-config] saved: provider=${merged.providerId} model=${merged.model || '(default)'} webSearch=${merged.webSearch.provider} thinking=${Object.entries(merged.thinking).filter(([, v]) => v).map(([k]) => k).join('/') || 'off'}`)
   return merged
 }
 
 /** 给前端的安全视图：抹掉 API key（只保留尾 4 位） */
-export function maskedSettings(s: LlmSettings): LlmSettings & { apiKeyMasked: string; hasKey: boolean } {
+export function maskedSettings(s: LlmSettings) {
   const hasKey = s.apiKey.length > 0
+  const ws = s.webSearch ?? DEFAULT_WEB_SEARCH
+  const hasTavily = ws.tavilyApiKey.length > 0 || !!(process.env.TAVILY_API_KEY || '').trim()
+  const hasBrave = ws.braveApiKey.length > 0 || !!(process.env.BRAVE_API_KEY || '').trim()
   return {
     ...s,
     apiKey: '',
     apiKeyMasked: hasKey ? `****${s.apiKey.slice(-4)}` : '',
     hasKey,
+    webSearch: {
+      provider: ws.provider,
+      tavilyApiKey: '',
+      braveApiKey: '',
+      tavilyKeyMasked: ws.tavilyApiKey ? `****${ws.tavilyApiKey.slice(-4)}` : '',
+      braveKeyMasked: ws.braveApiKey ? `****${ws.braveApiKey.slice(-4)}` : '',
+      hasTavilyKey: hasTavily,
+      hasBraveKey: hasBrave,
+    },
+  }
+}
+
+/** 解析 Web 搜索配置（SQLite 设置优先，环境变量兜底：WEB_SEARCH_PROVIDER / TAVILY_API_KEY / BRAVE_API_KEY） */
+export function resolveWebSearchConfig(): { provider: WebSearchProvider; tavilyApiKey: string; braveApiKey: string } {
+  const ws = getLlmSettings().webSearch ?? DEFAULT_WEB_SEARCH
+  const envProv = (process.env.WEB_SEARCH_PROVIDER || '').trim().toLowerCase()
+  const validProvs: WebSearchProvider[] = ['auto', 'tavily', 'brave', 'zai']
+  const provider: WebSearchProvider =
+    ws.provider && ws.provider !== 'auto'
+      ? ws.provider
+      : validProvs.includes(envProv as WebSearchProvider)
+        ? (envProv as WebSearchProvider)
+        : 'auto'
+  return {
+    provider,
+    tavilyApiKey: (ws.tavilyApiKey || process.env.TAVILY_API_KEY || '').trim(),
+    braveApiKey: (ws.braveApiKey || process.env.BRAVE_API_KEY || '').trim(),
   }
 }
 

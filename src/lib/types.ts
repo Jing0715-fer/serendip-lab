@@ -108,6 +108,20 @@ export type DirectionLiterature = {
   note?: string;
 };
 
+export type ExperimentVerifyStatus = 'pending' | 'running' | 'confirmed' | 'falsified';
+
+export type ExperimentDesignRow = {
+  hypothesis: string;
+  assay: string;
+  controls: string;
+  readout: string;
+  falsification: string;
+  verifyStatus?: ExperimentVerifyStatus;
+  resultNote?: string;
+  linkedNodeId?: string;
+  updatedAt?: number;
+};
+
 export type ResearchDirection = {
   title: string;
   why: string;
@@ -120,6 +134,7 @@ export type ResearchDirection = {
     methods: string[];
     expectedOutcome: string;
     risks?: string;
+    experimentMatrix?: ExperimentDesignRow[];
   };
   literature: DirectionLiterature[];
 };
@@ -139,6 +154,8 @@ export type Stats = {
   sourceCount: number;
   elapsedMs: number;
   round: number;
+  inputTokens?: number;
+  outputTokens?: number;
 };
 
 export type ActivityEvent = {
@@ -174,12 +191,188 @@ export type SessionFull = {
   budget: { maxSteps: number; maxMinutes: number };
 };
 
+export type NarrativeSnapshot = {
+  updatedAt: number;
+  nodeIds: string[];
+  nodeCount: number;
+  edgeCount: number;
+  boardDigest: string;
+};
+
+export type WatchSource = 'pubmed' | 'biorxiv';
+
+export type WatchCandidate = {
+  id: string;
+  source: WatchSource;
+  title: string;
+  abstract: string;
+  journal: string;
+  publishedDate: string;
+  firstAuthor: string;
+  pmid: string;
+  doi: string;
+  preprintId: string;
+  url: string;
+  sourceRef: string;
+};
+
+export type LiteratureWatchResult = {
+  sessionId: string;
+  query: string;
+  suggestedKeywords: string[];
+  days: number;
+  fromDate: string;
+  toDate: string;
+  scannedAt: number;
+  stats: {
+    pubmedRaw: number;
+    biorxivRaw: number;
+    skippedExisting: number;
+    newCount: number;
+    existingRefCount: number;
+  };
+  warnings: string[];
+  items: WatchCandidate[];
+};
+
+export type RetractionAlert = {
+  refKey: string;
+  severity: 'retracted' | 'erratum';
+  reason: string;
+  journal: string;
+  year: string;
+  title: string;
+  nodeIds: string[];
+};
+
+export type MetadataEnrichment = {
+  nodeId: string;
+  nodeTitle: string;
+  refKey: string;
+  summary: string;
+  patchDetailAppend: string;
+  addTags: string[];
+};
+
+export type InvalidEdgeIssue = {
+  edgeId: string;
+  source: string;
+  target: string;
+  relation: string;
+  reason: 'self_loop' | 'dangling_endpoint' | 'duplicate_edge';
+};
+
+export type DuplicateRefGroup = {
+  refKey: string;
+  nodeIds: string[];
+  titles: string[];
+};
+
+export type BoardHealthReport = {
+  sessionId: string;
+  checkedAt: number;
+  score: number;
+  counts: {
+    totalNodes: number;
+    totalEdges: number;
+    missingSource: number;
+    orphanNodes: number;
+    invalidEdges: number;
+    duplicateGroups: number;
+    retractionAlerts: number;
+    enrichableNodes: number;
+  };
+  missingSourceNodes: { id: string; title: string; kind: string }[];
+  orphanNodes: { id: string; title: string; kind: string }[];
+  invalidEdges: InvalidEdgeIssue[];
+  duplicateGroups: DuplicateRefGroup[];
+  retractionAlerts: RetractionAlert[];
+  enrichments: MetadataEnrichment[];
+  warnings: string[];
+};
+
+export type LocalFileKind = 'pdf' | 'csv' | 'tsv' | 'text';
+
+export type LocalImportNumericColumn = {
+  name: string;
+  count: number;
+  min: number;
+  max: number;
+  mean: number;
+  median: number;
+};
+
+export type LocalImportTableSummary = {
+  rowCount: number;
+  colCount: number;
+  headers: string[];
+  numericColumns: LocalImportNumericColumn[];
+  sampleRows: Record<string, string>[];
+};
+
+export type LocalImportReconciliationVerdict =
+  | 'supports'
+  | 'contradicts'
+  | 'inconclusive'
+  | 'control_check';
+
+export type LocalImportSuggestedLink = {
+  targetNodeId: string;
+  targetTitle: string;
+  relation: 'supports' | 'contradicts' | 'relates';
+  verdict: LocalImportReconciliationVerdict;
+  rationale: string;
+  matchedResidues?: string[];
+};
+
+export type LocalImportReconciliation = {
+  candidateId: string;
+  candidateTitle: string;
+  hypothesisId: string;
+  hypothesisTitle: string;
+  relation: 'supports' | 'contradicts' | 'relates';
+  verdict: LocalImportReconciliationVerdict;
+  rationale: string;
+  matchedResidues: string[];
+  confidence: number;
+};
+
+export type LocalImportCandidate = {
+  id: string;
+  kind: NodeKind;
+  title: string;
+  content: string;
+  detail: string;
+  sourceRef: string;
+  confidence: number;
+  tags: string[];
+  metrics: string[];
+  residues?: string[];
+  suggestedLink?: LocalImportSuggestedLink;
+};
+
+export type LocalImportParseResult = {
+  filename: string;
+  fileKind: LocalFileKind;
+  sizeBytes: number;
+  extractionMode: 'llm' | 'heuristic';
+  previewText: string;
+  tableSummary?: LocalImportTableSummary;
+  detectedEntities: string[];
+  detectedMetrics: string[];
+  detectedResidues?: string[];
+  reconciliations?: LocalImportReconciliation[];
+  warnings: string[];
+  candidates: LocalImportCandidate[];
+};
+
 export type SessionState = {
   session: SessionFull;
   messages: ChatMessage[];
   nodes: BoardNode[];
   edges: BoardEdge[];
   narrative: string;
+  narrativeSnapshot?: NarrativeSnapshot | null;
   questions: ResearchQuestion[];
   plan: Plan | null;
   directions: ResearchDirections | null;
@@ -242,6 +435,18 @@ export type ProviderProfileInfo = {
   note?: string;
 };
 
+export type WebSearchProvider = 'auto' | 'tavily' | 'brave' | 'zai';
+
+export type WebSearchSettingsView = {
+  provider: WebSearchProvider;
+  tavilyApiKey: string;
+  braveApiKey: string;
+  tavilyKeyMasked: string;
+  braveKeyMasked: string;
+  hasTavilyKey: boolean;
+  hasBraveKey: boolean;
+};
+
 export type LlmSettingsView = {
   providerId: string;
   model: string;
@@ -251,6 +456,8 @@ export type LlmSettingsView = {
   baseUrlOverride: string;
   temperature: number | null;
   thinking: Record<AgentFace, boolean>;
+  faceModels?: Partial<Record<AgentFace, string>>;
+  webSearch?: WebSearchSettingsView;
 };
 
 export type LlmConfigResponse = {
@@ -265,6 +472,75 @@ export type LlmTestResult = {
   provider: string;
   reply?: string;
   error?: string;
+};
+
+export type WebSearchTestResult = {
+  ok: boolean;
+  provider: string;
+  backend?: string;
+  latencyMs: number;
+  count: number;
+  sampleTitle?: string;
+  error?: string;
+};
+
+/* ---------------- 跨案卷全局实体与文献索引 ---------------- */
+
+export type GlobalEntityCategory = 'structure' | 'protein' | 'literature' | 'clinical';
+export type GlobalEntitySubType =
+  | 'PDB'
+  | 'EMDB'
+  | 'AlphaFold'
+  | 'UniProt'
+  | 'Gene'
+  | 'PMID'
+  | 'PMC'
+  | 'DOI'
+  | 'arXiv'
+  | 'ChEMBL'
+  | 'NCT';
+
+export type GlobalEntityCard = {
+  nodeId: string;
+  sessionId: string;
+  sessionTitle: string;
+  kind: NodeKind;
+  title: string;
+  content: string;
+  sourceRef: string | null;
+  sourceUrl: string | null;
+  confidence: number | null;
+  starred: boolean;
+  status: BoardNode['status'];
+  contradictCount: number;
+  tags: string[];
+  createdAt: number;
+};
+
+export type GlobalEntityEntry = {
+  key: string;
+  category: GlobalEntityCategory;
+  subType: GlobalEntitySubType;
+  label: string;
+  url: string;
+  sessionCount: number;
+  cardCount: number;
+  contradictCount: number;
+  starredCount: number;
+  maxConfidence: number | null;
+  latestAt: number;
+  cards: GlobalEntityCard[];
+};
+
+export type GlobalEntityIndexResponse = {
+  summary: {
+    totalEntities: number;
+    totalSessions: number;
+    totalIndexedCards: number;
+    multiSessionEntities: number;
+    byCategory: Record<GlobalEntityCategory, number>;
+  };
+  entities: GlobalEntityEntry[];
 };
 
 /** 远端模型列表发现结果（POST /llm-config/models） */

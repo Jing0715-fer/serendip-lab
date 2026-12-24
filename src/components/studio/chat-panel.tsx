@@ -1,16 +1,18 @@
 'use client';
 
 // chat-panel.tsx — 左侧对谈面板：苏格拉底访谈 + 调查直播 + steering 输入
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   ArrowRight,
   BrainCircuit,
   ChevronRight,
+  FastForward,
   FlaskConical,
   Loader2,
   Pin,
+  Plus,
   Search,
   SendHorizontal,
   Sparkles,
@@ -22,6 +24,7 @@ import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
 import { useStudio, isAgentWorking, fmtTime } from '@/store/studio';
 import type { ChatMessage } from '@/lib/types';
+import { LinkedText } from './linked-text';
 
 const SAMPLE_TOPICS = [
   '为什么线粒体保留了自己的基因组？',
@@ -30,13 +33,13 @@ const SAMPLE_TOPICS = [
   '肿瘤细胞代谢重编程的可逆性如何？',
 ];
 
-function MessageItem({ msg }: { msg: ChatMessage }) {
+const MessageItem = memo(function MessageItem({ msg }: { msg: ChatMessage }) {
   if (msg.role === 'system') {
     return (
-      <div className="my-1 flex justify-center px-6">
-        <span className="rounded-full border border-stone-300/70 bg-stone-100/80 px-3 py-1 text-[11px] leading-relaxed text-stone-500 dark:border-stone-700 dark:bg-stone-800/60 dark:text-stone-400">
-          {msg.content}
-        </span>
+      <div className="my-1.5 flex justify-center px-2">
+        <div className="w-full whitespace-pre-wrap break-words rounded-xl border border-stone-300/75 bg-stone-100/85 px-3 py-2 text-[11.5px] leading-relaxed text-stone-600 shadow-2xs dark:border-stone-700 dark:bg-stone-800/70 dark:text-stone-300">
+          <LinkedText text={msg.content} />
+        </div>
       </div>
     );
   }
@@ -48,26 +51,26 @@ function MessageItem({ msg }: { msg: ChatMessage }) {
 
   return (
     <motion.div
-      initial={{ opacity: 0, y: 8 }}
+      initial={{ opacity: 0, y: 6 }}
       animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.25 }}
+      transition={{ duration: 0.18 }}
       className={cn('flex w-full gap-2.5', isUser ? 'justify-end' : 'justify-start')}
     >
       {!isUser && (
-        <div className="mt-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-amber-800/30 bg-gradient-to-b from-[#f3e2c0] to-[#e4cd9e] text-[13px] shadow-sm dark:border-amber-700/40">
+        <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-amber-800/20 bg-gradient-to-b from-[#f7ebd2] to-[#ead6ae] text-[13px] shadow-xs dark:border-amber-700/40">
           🔍
         </div>
       )}
       <div
         className={cn(
-          'max-w-[86%] rounded-xl px-3.5 py-2.5 text-[13.5px] leading-relaxed shadow-sm',
+          'max-w-[87%] rounded-2xl px-3.5 py-2.5 text-[13.5px] leading-[1.6] shadow-xs',
           isUser
-            ? 'rounded-br-sm border border-[#7c3a12]/30 bg-gradient-to-b from-[#a3450f] to-[#8a380c] text-amber-50'
+            ? 'rounded-br-sm border border-[#8e4119]/25 bg-gradient-to-b from-[#9e471b] to-[#863813] text-[#fffaf2]'
             : isQuestion
-              ? 'rounded-bl-sm border border-amber-400/70 bg-[#fdf3d7] text-stone-800 dark:bg-amber-950/40 dark:text-amber-100'
+              ? 'rounded-bl-sm border border-amber-400/60 bg-[#fef6e1] text-stone-800 dark:bg-amber-950/40 dark:text-amber-100'
               : isSynthesis
-                ? 'rounded-bl-sm border border-emerald-600/40 bg-[#eef6ee] text-stone-800 dark:bg-emerald-950/30 dark:text-emerald-50'
-                : 'rounded-bl-sm border border-stone-300/80 bg-[#fdfaf1] text-stone-800 dark:border-stone-700 dark:bg-stone-800/80 dark:text-stone-100'
+                ? 'rounded-bl-sm border border-emerald-600/35 bg-[#eef7f0] text-stone-800 dark:bg-emerald-950/30 dark:text-emerald-50'
+                : 'rounded-bl-sm border border-stone-300/65 bg-white/90 text-stone-800 dark:border-stone-700 dark:bg-stone-800/85 dark:text-stone-100'
         )}
       >
         {isQuestion && (
@@ -83,22 +86,28 @@ function MessageItem({ msg }: { msg: ChatMessage }) {
         {isSteer && (
           <div className="mb-0.5 text-[10.5px] font-medium tracking-wide text-amber-200/90">线索补充 · Agent 将在检查点纳入</div>
         )}
-        <div className="whitespace-pre-wrap break-words">{msg.content}</div>
-        <div className={cn('mt-1 text-right text-[10px] tabular-nums', isUser ? 'text-amber-100/60' : 'text-stone-400')}>
+        <div className="whitespace-pre-wrap break-words">
+          {isUser ? msg.content : <LinkedText text={msg.content} />}
+        </div>
+        <div className={cn('mt-1 text-right text-[10px] tabular-nums', isUser ? 'text-amber-100/65' : 'text-stone-400')}>
           {fmtTime(msg.createdAt)}
         </div>
       </div>
     </motion.div>
   );
-}
+});
 
 function LiveInvestigation() {
   const session = useStudio((s) => s.session);
   const toolRunning = useStudio((s) => s.toolRunning);
   const lastThought = useStudio((s) => s.lastThought);
   const stats = useStudio((s) => s.stats);
+  const extendBudget = useStudio((s) => s.extendBudget);
   const setWorkspaceTab = useStudio((s) => s.setWorkspaceTab);
   const setMobileView = useStudio((s) => s.setMobileView);
+  const [extending, setExtending] = useState(false);
+
+  const lowBudget = Boolean(stats && stats.maxSteps - stats.stepsUsed <= 8);
 
   return (
     <div className="mx-2 mb-2 overflow-hidden rounded-xl border border-stone-300/80 bg-white/70 shadow-sm dark:border-stone-700 dark:bg-stone-800/60">
@@ -108,9 +117,31 @@ function LiveInvestigation() {
           侦探工作中
         </span>
         {stats && (
-          <span className="ml-auto text-[10px] tabular-nums text-stone-400">
+          <span className={cn('ml-auto text-[10px] tabular-nums', lowBudget ? 'font-medium text-amber-700 dark:text-amber-400' : 'text-stone-400')}>
             {stats.stepsUsed}/{stats.maxSteps} 步
           </span>
+        )}
+        {lowBudget && (
+          <button
+            type="button"
+            disabled={extending}
+            onClick={async () => {
+              setExtending(true);
+              try {
+                const res = await extendBudget({ addSteps: 20, addMinutes: 10 });
+                if (res) toast.success(`已在线追加 +20 步预算（上限 ${res.maxSteps ?? ''} 步）`);
+              } catch (e) {
+                toast.error(e instanceof Error ? e.message : '追加预算失败');
+              } finally {
+                setExtending(false);
+              }
+            }}
+            className="inline-flex items-center gap-0.5 rounded border border-amber-500/60 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200"
+            title="不中断当前调查，立即追加 20 步 / 10 分钟预算"
+          >
+            <Plus size={9} />
+            20步
+          </button>
         )}
         <button
           className="ml-1 flex items-center gap-0.5 text-[10.5px] text-stone-500 underline-offset-2 hover:underline dark:text-stone-400"
@@ -161,11 +192,14 @@ function LiveInvestigation() {
 export function ChatPanel() {
   const session = useStudio((s) => s.session);
   const messages = useStudio((s) => s.messages);
+  const stats = useStudio((s) => s.stats);
   const interviewBusy = useStudio((s) => s.interviewBusy);
   const sendChat = useStudio((s) => s.sendChat);
+  const extendBudget = useStudio((s) => s.extendBudget);
   const setResearchDialog = useStudio((s) => s.setResearchDialog);
   const connected = useStudio((s) => s.connected);
   const [draft, setDraft] = useState('');
+  const [extending, setExtending] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
 
@@ -173,7 +207,13 @@ export function ChatPanel() {
   const awaiting = session?.status === 'awaiting_user';
   const investigating = session && ['planning', 'investigating', 'synthesizing'].includes(session.phase);
   const ready = session?.ready ?? false;
-  const showResearchCTA = ready && !working && !awaiting && session && (session.phase === 'interview' || session.phase === 'done' || session.phase === 'idle');
+  const lastNotice = [...messages].reverse().find((m) => m.role === 'system' && m.kind === 'notice')?.content ?? '';
+  const isBudgetExhausted =
+    !working &&
+    !awaiting &&
+    session?.phase === 'done' &&
+    (Boolean(stats && stats.maxSteps > 0 && stats.stepsUsed >= stats.maxSteps) || lastNotice.includes('预算已用尽'));
+  const showResearchCTA = ready && !working && !awaiting && !isBudgetExhausted && session && (session.phase === 'interview' || session.phase === 'done' || session.phase === 'idle');
   const empty = messages.filter((m) => m.role !== 'system').length === 0;
 
   useEffect(() => {
@@ -264,6 +304,66 @@ export function ChatPanel() {
         {(working || investigating) && <LiveInvestigation />}
       </div>
 
+      {/* P7：预算耗尽后一键追加轮次续跑 CTA */}
+      <AnimatePresence>
+        {isBudgetExhausted && (
+          <motion.div
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 12 }}
+            className="mx-3 mb-2 rounded-xl border border-amber-600/45 bg-gradient-to-b from-[#fff7e2] to-[#f7e7be] px-3.5 py-2.5 shadow-sm dark:border-amber-700/50 dark:from-amber-950/55 dark:to-amber-900/40"
+          >
+            <div className="mb-2 flex items-center gap-2">
+              <FastForward size={15} className="shrink-0 text-amber-800 dark:text-amber-400" />
+              <div className="min-w-0 flex-1">
+                <div className="text-[12.5px] font-semibold text-stone-800 dark:text-amber-100">
+                  本轮预算已用尽（第 {stats?.round ?? 1} 轮 · {stats?.stepsUsed ?? 0}/{stats?.maxSteps ?? 40} 步）
+                </div>
+                <div className="text-[11px] text-stone-500 dark:text-amber-200/75">
+                  保留当前证据墙与推演上下文，一键追加步数继续深挖
+                </div>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {([
+                { steps: 20, minutes: 10, label: '+20 步续跑' },
+                { steps: 40, minutes: 15, label: '+40 步深度续跑' },
+              ] as const).map((opt) => (
+                <Button
+                  key={opt.steps}
+                  size="sm"
+                  disabled={extending}
+                  onClick={async () => {
+                    setExtending(true);
+                    try {
+                      await extendBudget({ addSteps: opt.steps, addMinutes: opt.minutes });
+                      toast.success(`已追加 +${opt.steps} 步 / +${opt.minutes} 分钟，开始下一轮续跑`);
+                    } catch (e) {
+                      toast.error(e instanceof Error ? e.message : '续跑启动失败');
+                    } finally {
+                      setExtending(false);
+                    }
+                  }}
+                  className="h-7 gap-1 bg-gradient-to-b from-[#a3450f] to-[#8a380c] px-2.5 text-[11.5px] text-amber-50 hover:from-[#8f3c0c]"
+                >
+                  {extending ? <Loader2 size={11} className="animate-spin" /> : <Plus size={11} />}
+                  {opt.label}
+                </Button>
+              ))}
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={extending}
+                onClick={() => setResearchDialog(true)}
+                className="h-7 border-amber-700/40 bg-white/75 px-2.5 text-[11.5px] text-stone-700 hover:bg-white dark:border-amber-700/50 dark:bg-stone-900/60 dark:text-amber-100"
+              >
+                自定义聚焦
+              </Button>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* 进入调查 CTA */}
       <AnimatePresence>
         {showResearchCTA && (
@@ -280,7 +380,7 @@ export function ChatPanel() {
               <FlaskConical size={17} className="shrink-0 text-amber-800 dark:text-amber-400" />
               <div className="flex-1">
                 <div className="text-[13px] font-semibold text-stone-800 dark:text-amber-100">
-                  {session?.phase === 'done' || (useStudio.getState().stats?.round ?? 0) > 0 ? '继续自主调查' : '进入自主调查'}
+                  {session?.phase === 'done' || (stats?.round ?? 0) > 0 ? '继续自主调查' : '进入自主调查'}
                 </div>
                 <div className="text-[11px] text-stone-500 dark:text-amber-200/70">
                   侦探将检索 PubMed / OpenAlex / UniProt 等数据库，把证据钉上证据墙
