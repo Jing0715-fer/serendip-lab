@@ -28,7 +28,7 @@ export function directionsRunning(sessionId: string): boolean {
 }
 
 // ---------- 输入组装：把整面证据墙压成一份给战略顾问看的简报 ----------
-export function buildBriefing(sessionId: string): string | null {
+function buildBriefing(sessionId: string): string | null {
   const row = getSessionRow(sessionId)
   if (!row) return null
   const nodes = listNodes(sessionId)

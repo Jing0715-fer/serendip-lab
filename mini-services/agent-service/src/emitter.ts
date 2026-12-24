@@ -24,20 +24,14 @@ type Client = {
 let nextClientId = 1
 const clients = new Map<number, Client>()
 
-export function registerClient(sessionId: string, send: (event: string, data: unknown) => void, close: () => void): Client {
+function registerClient(sessionId: string, send: (event: string, data: unknown) => void, close: () => void): Client {
   const c: Client = { id: nextClientId++, sessionId, send, close }
   clients.set(c.id, c)
   return c
 }
 
-export function unregisterClient(c: Client) {
+function unregisterClient(c: Client) {
   clients.delete(c.id)
-}
-
-export function clientCount(sessionId: string): number {
-  let n = 0
-  for (const c of clients.values()) if (c.sessionId === sessionId) n++
-  return n
 }
 
 export function broadcast(sessionId: string, event: string, data: unknown) {

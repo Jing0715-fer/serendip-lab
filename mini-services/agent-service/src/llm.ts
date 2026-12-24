@@ -21,7 +21,7 @@ import type { ToolSchema } from './tools'
 let zai: any = null
 let zaiUnavailable = false
 
-export async function getZai() {
+async function getZai() {
   if (zai) return zai
   const mod: any = await import('z-ai-web-dev-sdk')
   const ZAI = mod?.default ?? mod
