@@ -1,19 +1,23 @@
 'use client';
 
-// canvas-toolbar.tsx — 证据墙顶部工具栏：视图统计 / 类型快捷筛选 / 搜索 / 星标 / 标签 / 矛盾 / 主干 / 同源去重 / 引文核验 / 多选与新建
+// canvas-toolbar.tsx — 单行收口版证据墙工具栏：视图切换 / 搜索与聚焦菜单 / 静默体检异常胶囊 / 添加线索与画布工具
 import {
   AlertTriangle,
+  Check,
   CheckSquare,
+  ChevronDown,
   CopyCheck,
   Eye,
   EyeOff,
   FileUp,
+  Filter,
   GitBranch,
   Layers,
   LayoutDashboard,
   LayoutGrid,
   Library,
   Loader2,
+  MoreHorizontal,
   Plus,
   Search,
   ShieldAlert,
@@ -24,8 +28,17 @@ import {
   X,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { cn } from '@/lib/utils';
 import { NODE_KIND_LABEL, type NodeKind } from '@/lib/types';
+import type { SilentBoardPulse } from '@/lib/silent-audit';
 import type { BoardLayoutMode } from '@/components/canvas/board-layout';
 import type { EvidenceViewMode } from './evidence-outline-view';
 
@@ -78,6 +91,7 @@ export type CanvasToolbarProps = {
   selectMode: boolean;
   selectedCount: number;
   onToggleSelectMode: () => void;
+  silentPulse?: SilentBoardPulse;
   onOpenHealthCheck: () => void;
   onOpenKnowledge: () => void;
   onOpenLocalImport: () => void;
@@ -131,14 +145,35 @@ export function CanvasToolbar({
   selectMode,
   selectedCount,
   onToggleSelectMode,
+  silentPulse,
   onOpenHealthCheck,
   onOpenKnowledge,
   onOpenLocalImport,
   onOpenAddClue,
 }: CanvasToolbarProps) {
+  const activeFocusCount =
+    (starredOnly ? 1 : 0) +
+    (contradictionsOnly ? 1 : 0) +
+    (backboneOnly ? 1 : 0) +
+    (unverifiedOnly ? 1 : 0) +
+    (activeTagsCount > 0 ? 1 : 0) +
+    (activeKind ? 1 : 0);
+
+  const showAnomalyCapsule =
+    totalNodesCount > 0 &&
+    (Boolean(silentPulse?.needsAttention) ||
+      verifyingRefs ||
+      dedupPanelOpen ||
+      Boolean(activeDupKey));
+
+  const pulseTone =
+    (silentPulse?.score ?? 100) < 75
+      ? 'border-rose-400/80 bg-rose-50/90 text-rose-900 hover:bg-rose-100/90 dark:border-rose-800 dark:bg-rose-950/45 dark:text-rose-200'
+      : 'border-amber-400/85 bg-amber-50/90 text-amber-950 hover:bg-amber-100/90 dark:border-amber-700/80 dark:bg-amber-950/45 dark:text-amber-200';
+
   return (
-    <div className="flex flex-wrap items-center gap-2 border-b border-stone-300/60 bg-[#f8f5ef]/90 px-3 py-1.5 dark:border-stone-800 dark:bg-[#171411]/90">
-      {/* 画布 / 表格大纲 视图切换 */}
+    <div className="flex flex-wrap items-center gap-2 border-b border-stone-300/60 bg-[#f8f5ef]/95 px-3 py-1.5 dark:border-stone-800 dark:bg-[#171411]/95">
+      {/* 1. 视图切换与规模统计 */}
       <div
         className="inline-flex items-center rounded-md border border-stone-300/90 bg-white/85 p-0.5 text-[11.5px] shadow-2xs dark:border-stone-700 dark:bg-stone-800/80"
         role="tablist"
@@ -171,45 +206,46 @@ export function CanvasToolbar({
               ? 'bg-[#9a4419] text-amber-50 shadow-2xs'
               : 'text-stone-600 hover:text-stone-900 dark:text-stone-300 dark:hover:text-stone-100'
           )}
-          title="按层级分组、排序筛选与快速定位的表格大纲视图（适合大案卷浏览）"
+          title="按层级分组、排序筛选与快速定位的表格大纲视图"
         >
           <TableProperties size={12} />
-          <span>表格大纲</span>
+          <span>大纲</span>
         </button>
       </div>
 
       <span className="flex items-center gap-1.5 text-[11.5px] font-medium tabular-nums text-stone-600 dark:text-stone-300">
         {hasSubFilter ? (
           <>
-            筛选 <strong className="text-emerald-700 dark:text-emerald-400">{displayNodesCount}</strong>/{totalNodesCount} 卡片 · {displayEdgesCount} 线索
+            筛选 <strong className="text-emerald-700 dark:text-emerald-400">{displayNodesCount}</strong>/{totalNodesCount} 卡
           </>
         ) : contradictionsOnly ? (
           <>
-            矛盾 <strong className="text-rose-700 dark:text-rose-400">{displayNodesCount}</strong>/{totalNodesCount} 卡片 · {displayEdgesCount} 线索
+            矛盾 <strong className="text-rose-700 dark:text-rose-400">{displayNodesCount}</strong>/{totalNodesCount} 卡
           </>
         ) : backboneOnly ? (
           <>
-            主干 <strong className="text-[#9a4419] dark:text-amber-300">{displayNodesCount}</strong>/{totalNodesCount} 卡片 · {displayEdgesCount} 线索
+            主干 <strong className="text-[#9a4419] dark:text-amber-300">{displayNodesCount}</strong>/{totalNodesCount} 卡
           </>
         ) : (
           <>
-            {totalNodesCount} 卡片 · {totalEdgesCount} 线索
+            {totalNodesCount} 卡 · {totalEdgesCount} 线索
           </>
         )}
-        {hasSubFilter && (
+        {(hasSubFilter || contradictionsOnly || backboneOnly) && (
           <button
             type="button"
             onClick={onResetFilters}
             className="rounded bg-stone-200/80 px-1.5 py-0.5 text-[10.5px] text-stone-600 transition-colors hover:bg-stone-300/80 hover:text-stone-900 dark:bg-stone-800 dark:text-stone-300"
-            title="重置所有筛选条件"
+            title="重置全部筛选与聚焦状态"
           >
             重置
           </button>
         )}
       </span>
 
+      {/* 超宽屏保留类型快捷胶囊，小屏收口在「聚焦视图」菜单中 */}
       {totalNodesCount > 0 && (
-        <div className="hidden items-center gap-1 xl:flex">
+        <div className="hidden items-center gap-1 2xl:flex">
           <span className="mx-1 h-3.5 w-px bg-stone-300/80 dark:bg-stone-700" />
           <button
             type="button"
@@ -245,8 +281,9 @@ export function CanvasToolbar({
         </div>
       )}
 
-      <div className="ml-auto flex flex-wrap items-center gap-1.5">
-        {/* 实时关键词 / PMID 搜索框 */}
+      {/* 右侧核心操作组：搜索 + 聚焦视图 + 静默异常胶囊 + 添加线索 + 更多工具 */}
+      <div className="ml-auto flex items-center gap-1.5">
+        {/* 2. 搜索框 */}
         {totalNodesCount > 0 && (
           <div className="relative flex items-center">
             <Search size={12} className="pointer-events-none absolute left-2 text-stone-400" />
@@ -254,8 +291,8 @@ export function CanvasToolbar({
               type="text"
               value={searchQuery}
               onChange={(e) => onSearchQueryChange(e.target.value)}
-              placeholder="搜标题/PMID/标签…"
-              className="h-7 w-[148px] rounded-md border border-stone-300/90 bg-white/85 pl-6.5 pr-6 text-[11.5px] text-stone-700 outline-none transition-all placeholder:text-stone-400 focus:w-[190px] focus:border-amber-600/70 dark:border-stone-700 dark:bg-stone-800/80 dark:text-stone-200"
+              placeholder="搜标题/PMID/残基…"
+              className="h-7 w-[142px] rounded-md border border-stone-300/90 bg-white/85 pl-6.5 pr-6 text-[11.5px] text-stone-700 outline-none transition-all placeholder:text-stone-400 focus:w-[196px] focus:border-amber-600/70 dark:border-stone-700 dark:bg-stone-800/80 dark:text-stone-200"
             />
             {searchQuery && (
               <button
@@ -270,302 +307,298 @@ export function CanvasToolbar({
           </div>
         )}
 
-        {/* 仅看星标收藏 */}
-        {(starredCount > 0 || starredOnly) && (
-          <Button
-            size="sm"
-            variant="outline"
-            className={cn(
-              'h-7 gap-1 text-[12px]',
-              starredOnly
-                ? 'border-amber-600 bg-amber-600 text-amber-50 hover:bg-amber-700 hover:text-amber-50'
-                : 'border-amber-400/80 bg-amber-50/75 text-amber-950 hover:bg-amber-100/80 dark:border-amber-700/70 dark:bg-amber-950/30 dark:text-amber-200'
-            )}
-            onClick={onToggleStarredOnly}
-            title="仅显示已加星标收藏的重点卡片"
-          >
-            <Star size={12} className={starredOnly ? 'fill-current' : 'fill-amber-500 text-amber-600'} />
-            <span className="hidden sm:inline">星标</span>
-            <span
-              className={cn(
-                'rounded-full px-1.5 text-[10px] font-semibold tabular-nums',
-                starredOnly ? 'bg-amber-50/20 text-amber-50' : 'bg-amber-700/15 text-amber-900 dark:text-amber-200'
-              )}
-            >
-              {starredCount}
-            </span>
-          </Button>
-        )}
-
-        {/* 自定义标签快速筛选 */}
-        {(tagStatsCount > 0 || activeTagsCount > 0) && (
-          <Button
-            size="sm"
-            variant="outline"
-            className={cn(
-              'h-7 gap-1 text-[12px]',
-              tagPanelOpen || activeTagsCount > 0
-                ? 'border-emerald-700 bg-emerald-700 text-emerald-50 hover:bg-emerald-800 hover:text-emerald-50'
-                : 'border-stone-300/90 bg-white/80 text-stone-700 hover:bg-white dark:border-stone-700 dark:bg-stone-800/80 dark:text-stone-200'
-            )}
-            onClick={onToggleTagPanel}
-            title="展开按自定义标签快速筛选证据卡片"
-          >
-            <Tag size={12} />
-            <span className="hidden sm:inline">标签筛选</span>
-            <span
-              className={cn(
-                'rounded-full px-1.5 text-[10px] font-semibold tabular-nums',
-                tagPanelOpen || activeTagsCount > 0
-                  ? 'bg-emerald-50/20 text-emerald-50'
-                  : 'bg-stone-200/80 text-stone-700 dark:bg-stone-700 dark:text-stone-200'
-              )}
-            >
-              {activeTagsCount > 0 ? activeTagsCount : tagStatsCount}
-            </span>
-          </Button>
-        )}
-
-        {/* 矛盾子图聚焦视图 */}
-        {conflictsCoreCount > 0 && (
-          <Button
-            size="sm"
-            variant="outline"
-            className={cn(
-              'h-7 gap-1 text-[12px]',
-              contradictionsOnly
-                ? 'border-rose-700 bg-rose-700 text-rose-50 hover:bg-rose-800 hover:text-rose-50'
-                : 'border-rose-300/80 bg-rose-50/70 text-rose-900 hover:bg-rose-100/80 dark:border-rose-800/70 dark:bg-rose-950/30 dark:text-rose-300'
-            )}
-            onClick={onToggleContradictions}
-            title="进入矛盾子图聚焦视图：按冲突簇高亮定位反驳边、争议假说及 1-hop 上下文"
-          >
-            <AlertTriangle size={12} />
-            <span>矛盾聚焦</span>
-            <span
-              className={cn(
-                'rounded-full px-1.5 text-[10px] font-semibold tabular-nums',
-                contradictionsOnly ? 'bg-rose-50/20 text-rose-50' : 'bg-rose-700/15 text-rose-800 dark:text-rose-200'
-              )}
-            >
-              {conflictsClusterCount > 0 ? `${conflictsClusterCount}簇` : conflictsCoreCount}
-            </span>
-          </Button>
-        )}
-
-        {/* 仅看主干视图 */}
-        {totalNodesCount > 12 && (
-          <Button
-            size="sm"
-            variant="outline"
-            className={cn(
-              'h-7 gap-1 border-stone-300/90 text-[12px] dark:border-stone-700',
-              backboneOnly
-                ? 'border-[#9a4419]/60 bg-[#9a4419] text-amber-50 hover:bg-[#823814] hover:text-amber-50'
-                : 'bg-white/80 text-stone-700 hover:bg-white dark:bg-stone-800/80 dark:text-stone-200'
-            )}
-            onClick={onToggleBackbone}
-            title="折叠外围细枝末节，仅保留核心问题、洞见、待查缺口、星标重点及高关联核心假说/证据"
-          >
-            <GitBranch size={12.5} />
-            <span>{backboneOnly ? '显示全部' : '仅看主干'}</span>
-          </Button>
-        )}
-
-        {/* 同 PMID 去重提示 */}
-        {dupGroupsCount > 0 && (
-          <Button
-            size="sm"
-            variant="outline"
-            className={cn(
-              'h-7 gap-1 text-[12px]',
-              dedupPanelOpen || activeDupKey
-                ? 'border-amber-600 bg-amber-100 text-amber-950 hover:bg-amber-200/80 dark:border-amber-600 dark:bg-amber-950/60 dark:text-amber-200'
-                : 'border-amber-400/80 bg-amber-50/90 text-amber-900 hover:bg-amber-100/80 dark:border-amber-700/70 dark:bg-amber-950/30 dark:text-amber-300'
-            )}
-            onClick={onToggleDedupPanel}
-            title="检测同一 PMID / PMC / DOI 被多张卡片重复引用的情况"
-          >
-            <CopyCheck size={12.5} />
-            <span>同源重复</span>
-            <span className="rounded-full bg-amber-700/15 px-1.5 text-[10.5px] font-semibold tabular-nums">
-              {dupGroupsCount}
-            </span>
-          </Button>
-        )}
-
-        {/* 仅看待查引文筛选 */}
-        {(unverifiedNodesCount > 0 || unverifiedOnly) && (
-          <Button
-            size="sm"
-            variant="outline"
-            className={cn(
-              'h-7 gap-1 text-[12px]',
-              unverifiedOnly
-                ? 'border-amber-700 bg-amber-700 text-amber-50 hover:bg-amber-800 hover:text-amber-50'
-                : 'border-amber-400/80 bg-amber-50/80 text-amber-950 hover:bg-amber-100/90 dark:border-amber-700/70 dark:bg-amber-950/30 dark:text-amber-200'
-            )}
-            onClick={onToggleUnverifiedOnly}
-            title="仅显示带 unverified-ref 标记、尚未通过引文核验的卡片"
-          >
-            <ShieldAlert size={12.5} />
-            <span>仅看待查引文</span>
-            <span
-              className={cn(
-                'rounded-full px-1.5 text-[10px] font-semibold tabular-nums',
-                unverifiedOnly ? 'bg-amber-50/20 text-amber-50' : 'bg-amber-700/15 text-amber-900 dark:text-amber-200'
-              )}
-            >
-              {unverifiedCountInBase}
-            </span>
-          </Button>
-        )}
-
-        {/* 一键核验待查引文 */}
-        {unverifiedNodesCount > 0 && (
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={verifyingRefs}
-            className="h-7 gap-1 border-amber-400/80 bg-amber-50/90 text-[12px] text-amber-900 hover:bg-amber-100/90 dark:border-amber-700/70 dark:bg-amber-950/35 dark:text-amber-200"
-            onClick={onVerifyUnverifiedRefs}
-            title="自动查询 PubMed / PMC / OpenAlex / RCSB / UniProt 核验带 unverified-ref 标记的卡片引文"
-          >
-            {verifyingRefs ? <Loader2 size={12} className="animate-spin" /> : <ShieldCheck size={12.5} />}
-            <span>核验引文</span>
-            <span className="rounded-full bg-amber-700/15 px-1.5 text-[10px] font-semibold tabular-nums">
-              {unverifiedNodesCount}
-            </span>
-          </Button>
-        )}
-
-        {viewMode === 'canvas' && displayEdgesCount > 0 && (
-          <>
-            <Button
-              size="sm"
-              variant="outline"
-              className={cn(
-                'h-7 gap-1 border-stone-300/90 text-[12px] dark:border-stone-700',
-                focusEdgesOnly
-                  ? 'border-sky-600/60 bg-sky-100/85 text-sky-950 hover:bg-sky-100 dark:border-sky-700 dark:bg-sky-950/60 dark:text-sky-200'
-                  : 'bg-white/80 text-stone-600 hover:bg-white dark:bg-stone-800/80 dark:text-stone-300'
-              )}
-              onClick={onToggleFocusEdgesOnly}
-              title="焦点连线模式：默认隐去非焦点连线以消除画布蜘蛛网，悬停或选中任意卡片时立即清晰高亮其关联红绳"
-            >
-              {focusEdgesOnly ? <EyeOff size={12} /> : <Eye size={12} />}
-              <span className="hidden sm:inline">{focusEdgesOnly ? '焦点连线' : '全部连线'}</span>
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              className={cn(
-                'h-7 gap-1 border-stone-300/90 text-[12px] dark:border-stone-700',
-                showAllLabels
-                  ? 'border-amber-700/50 bg-amber-100/80 text-amber-950 hover:bg-amber-100 dark:bg-amber-950/50 dark:text-amber-200'
-                  : 'bg-white/80 text-stone-600 hover:bg-white dark:bg-stone-800/80 dark:text-stone-300'
-              )}
-              onClick={onToggleShowAllLabels}
-              title="默认悬停卡片时显示关联标签；点击可常显全部连线标签"
-            >
-              <Tag size={12} />
-              <span className="hidden sm:inline">{showAllLabels ? '隐藏标签' : '连线标签'}</span>
-            </Button>
-          </>
-        )}
-        {viewMode === 'canvas' && displayNodesCount > 1 && (
-          <>
-            <Button
-              size="sm"
-              variant="outline"
-              className={cn(
-                'h-7 gap-1 text-[12px]',
-                layoutMode === 'causal'
-                  ? 'border-amber-700/70 bg-amber-100/90 text-amber-950 hover:bg-amber-100 dark:border-amber-600/70 dark:bg-amber-950/60 dark:text-amber-200'
-                  : 'border-stone-300/90 bg-white/80 text-stone-700 hover:bg-white dark:border-stone-700 dark:bg-stone-800/80 dark:text-stone-200'
-              )}
-              onClick={onCausalLayout}
-              title="按「问题 → 假说/洞见 → 证据 → 文献源」因果层级自动排布并保存坐标"
-            >
-              <Layers size={13} />
-              <span className="hidden md:inline">因果分层</span>
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              className="h-7 gap-1 border-stone-300/90 bg-white/80 text-[12px] text-stone-700 hover:bg-white dark:border-stone-700 dark:bg-stone-800/80 dark:text-stone-200"
-              onClick={onRelayout}
-              title="按防重叠均衡多列自动整理卡片位置"
-            >
-              <LayoutGrid size={13} />
-              <span className="hidden md:inline">整理排版</span>
-            </Button>
-          </>
-        )}
+        {/* 2b. 智能聚焦菜单（收口 7 项筛选与显示开关） */}
         {totalNodesCount > 0 && (
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-7 gap-1 border-emerald-400/70 bg-emerald-50/75 text-[12px] text-emerald-900 hover:bg-emerald-100/80 dark:border-emerald-800 dark:bg-emerald-950/35 dark:text-emerald-300"
-            onClick={onOpenHealthCheck}
-            title="证据墙一键体检：核查缺失出处、异常边、重复引用、PubMed/CrossRef 撤稿预警与缺失元数据补全"
-          >
-            <ShieldCheck size={12.5} />
-            <span className="hidden sm:inline">一键体检</span>
-          </Button>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                size="sm"
+                variant="outline"
+                className={cn(
+                  'h-7 gap-1 text-[12px]',
+                  activeFocusCount > 0
+                    ? 'border-[#9a4419]/70 bg-[#9a4419] text-amber-50 hover:bg-[#823814] hover:text-amber-50'
+                    : 'border-stone-300/90 bg-white/85 text-stone-700 hover:bg-white dark:border-stone-700 dark:bg-stone-800/80 dark:text-stone-200'
+                )}
+                title="筛选与画布聚焦视图（星标 / 标签 / 矛盾 / 主干 / 焦点连线 / 类型）"
+              >
+                <Filter size={12} />
+                <span>聚焦视图</span>
+                {activeFocusCount > 0 && (
+                  <span className="rounded-full bg-amber-50/20 px-1.5 text-[10px] font-semibold tabular-nums">
+                    {activeFocusCount}
+                  </span>
+                )}
+                <ChevronDown size={11} className="opacity-75" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-56">
+              <DropdownMenuLabel className="text-[11px] text-stone-500">
+                子图聚焦与筛选
+              </DropdownMenuLabel>
+              {totalNodesCount > 12 && (
+                <DropdownMenuItem onClick={onToggleBackbone} className="justify-between text-[12px]">
+                  <span className="flex items-center gap-2">
+                    <GitBranch size={13} className="text-[#9a4419]" />
+                    仅看主干骨架
+                  </span>
+                  {backboneOnly && <Check size={13} className="text-emerald-600" />}
+                </DropdownMenuItem>
+              )}
+              {conflictsCoreCount > 0 && (
+                <DropdownMenuItem onClick={onToggleContradictions} className="justify-between text-[12px]">
+                  <span className="flex items-center gap-2">
+                    <AlertTriangle size={13} className="text-rose-600" />
+                    矛盾聚焦
+                    <span className="rounded bg-rose-100 px-1.5 py-0.2 text-[10px] font-semibold text-rose-700 dark:bg-rose-950 dark:text-rose-300">
+                      {conflictsClusterCount > 0 ? `${conflictsClusterCount}簇` : conflictsCoreCount}
+                    </span>
+                  </span>
+                  {contradictionsOnly && <Check size={13} className="text-emerald-600" />}
+                </DropdownMenuItem>
+              )}
+              {(starredCount > 0 || starredOnly) && (
+                <DropdownMenuItem onClick={onToggleStarredOnly} className="justify-between text-[12px]">
+                  <span className="flex items-center gap-2">
+                    <Star size={13} className="fill-amber-400 text-amber-500" />
+                    仅看星标收藏 ({starredCount})
+                  </span>
+                  {starredOnly && <Check size={13} className="text-emerald-600" />}
+                </DropdownMenuItem>
+              )}
+              {(tagStatsCount > 0 || activeTagsCount > 0) && (
+                <DropdownMenuItem onClick={onToggleTagPanel} className="justify-between text-[12px]">
+                  <span className="flex items-center gap-2">
+                    <Tag size={13} className="text-emerald-600" />
+                    标签筛选栏 ({activeTagsCount > 0 ? `已选 ${activeTagsCount}` : tagStatsCount})
+                  </span>
+                  {(tagPanelOpen || activeTagsCount > 0) && <Check size={13} className="text-emerald-600" />}
+                </DropdownMenuItem>
+              )}
+              {(unverifiedNodesCount > 0 || unverifiedOnly) && (
+                <DropdownMenuItem onClick={onToggleUnverifiedOnly} className="justify-between text-[12px]">
+                  <span className="flex items-center gap-2">
+                    <ShieldAlert size={13} className="text-amber-600" />
+                    仅看待查引文 ({unverifiedCountInBase})
+                  </span>
+                  {unverifiedOnly && <Check size={13} className="text-emerald-600" />}
+                </DropdownMenuItem>
+              )}
+
+              {viewMode === 'canvas' && displayEdgesCount > 0 && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuLabel className="text-[11px] text-stone-500">
+                    画布连线显示
+                  </DropdownMenuLabel>
+                  <DropdownMenuItem onClick={onToggleFocusEdgesOnly} className="justify-between text-[12px]">
+                    <span className="flex items-center gap-2">
+                      {focusEdgesOnly ? <EyeOff size={13} className="text-sky-600" /> : <Eye size={13} />}
+                      焦点连线降噪
+                    </span>
+                    {focusEdgesOnly && <Check size={13} className="text-emerald-600" />}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={onToggleShowAllLabels} className="justify-between text-[12px]">
+                    <span className="flex items-center gap-2">
+                      <Tag size={13} className="text-amber-700" />
+                      常显全部连线标签
+                    </span>
+                    {showAllLabels && <Check size={13} className="text-emerald-600" />}
+                  </DropdownMenuItem>
+                </>
+              )}
+
+              <DropdownMenuSeparator />
+              <DropdownMenuLabel className="text-[11px] text-stone-500">
+                按卡片类型筛选
+              </DropdownMenuLabel>
+              <DropdownMenuItem onClick={() => onSelectKind(null)} className="justify-between text-[12px]">
+                <span>全部类型 ({totalNodesCount})</span>
+                {activeKind === null && !activeDupKey && <Check size={13} className="text-emerald-600" />}
+              </DropdownMenuItem>
+              {FILTER_KINDS.filter((k) => (kindCounts[k] ?? 0) > 0).map((k) => (
+                <DropdownMenuItem
+                  key={k}
+                  onClick={() => onSelectKind(activeKind === k ? null : k)}
+                  className="justify-between text-[12px]"
+                >
+                  <span>
+                    {NODE_KIND_LABEL[k]} ({kindCounts[k]})
+                  </span>
+                  {activeKind === k && !activeDupKey && <Check size={13} className="text-emerald-600" />}
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuContent>
+          </DropdownMenu>
         )}
-        {displayNodesCount > 0 && (
+
+        {/* 3. 静默体检异常胶囊（健康时零打扰隐藏；发现异常时自动浮现 1 枚紧凑入口） */}
+        {showAnomalyCapsule && (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                size="sm"
+                variant="outline"
+                className={cn('h-7 gap-1.5 text-[11.5px] font-medium', pulseTone)}
+                title={
+                  silentPulse?.topIssueHint
+                    ? `后台静默体检发现：${silentPulse.topIssueHint}（点击一键处理）`
+                    : '点击查看证据墙体检与引用修复项'
+                }
+              >
+                {verifyingRefs ? (
+                  <Loader2 size={12} className="animate-spin" />
+                ) : (
+                  <span className="relative flex h-2 w-2">
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-500 opacity-60" />
+                    <span className="relative inline-flex h-2 w-2 rounded-full bg-amber-600" />
+                  </span>
+                )}
+                <span>{verifyingRefs ? '核验引文中…' : silentPulse?.summaryLabel || '待体检项'}</span>
+                <ChevronDown size={11} className="opacity-70" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-64">
+              <DropdownMenuLabel className="space-y-0.5">
+                <div className="text-[12px] font-semibold text-stone-800 dark:text-stone-100">
+                  静默体检脉冲 · 健康分 {silentPulse?.score ?? 100}/100
+                </div>
+                {silentPulse?.topIssueHint && (
+                  <div className="text-[11px] font-normal text-stone-500">
+                    {silentPulse.topIssueHint}
+                  </div>
+                )}
+              </DropdownMenuLabel>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onClick={onOpenHealthCheck} className="gap-2 text-[12px]">
+                <ShieldCheck size={13.5} className="text-emerald-600" />
+                <span>打开全量体检与一键修复</span>
+              </DropdownMenuItem>
+              {dupGroupsCount > 0 && (
+                <DropdownMenuItem onClick={onToggleDedupPanel} className="justify-between text-[12px]">
+                  <span className="flex items-center gap-2">
+                    <CopyCheck size={13.5} className="text-amber-600" />
+                    <span>查看同源重复引用 ({dupGroupsCount} 组)</span>
+                  </span>
+                  {dedupPanelOpen && <Check size={13} className="text-emerald-600" />}
+                </DropdownMenuItem>
+              )}
+              {unverifiedNodesCount > 0 && (
+                <DropdownMenuItem
+                  disabled={verifyingRefs}
+                  onClick={onVerifyUnverifiedRefs}
+                  className="gap-2 text-[12px]"
+                >
+                  {verifyingRefs ? (
+                    <Loader2 size={13.5} className="animate-spin text-amber-600" />
+                  ) : (
+                    <ShieldAlert size={13.5} className="text-amber-600" />
+                  )}
+                  <span>一键核验待查引文 ({unverifiedNodesCount} 张)</span>
+                </DropdownMenuItem>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
+
+        {/* 多选激活时保留显式退出按钮，避免用户迷失在多选态 */}
+        {selectMode && (
           <Button
             size="sm"
             variant="outline"
-            className={cn(
-              'h-7 gap-1 text-[12px]',
-              selectMode
-                ? 'border-[#9a4419] bg-[#9a4419] text-amber-50 hover:bg-[#823814] hover:text-amber-50'
-                : 'border-stone-300/90 bg-white/80 text-stone-700 hover:bg-white dark:border-stone-700 dark:bg-stone-800/80 dark:text-stone-200'
-            )}
+            className="h-7 gap-1 border-[#9a4419] bg-[#9a4419] text-[12px] text-amber-50 hover:bg-[#823814] hover:text-amber-50"
             onClick={onToggleSelectMode}
-            title="开启多选模式：支持批量收藏、批量打标签与批量删除"
+            title="退出批量多选模式"
           >
-            <CheckSquare size={12.5} />
-            <span className="hidden sm:inline">{selectMode ? '退出多选' : '多选'}</span>
-            {selectMode && selectedCount > 0 && (
+            <CheckSquare size={12} />
+            <span>退出多选</span>
+            {selectedCount > 0 && (
               <span className="rounded-full bg-amber-50/20 px-1.5 text-[10px] font-semibold tabular-nums">
                 {selectedCount}
               </span>
             )}
           </Button>
         )}
-        <Button
-          size="sm"
-          variant="outline"
-          className="h-7 gap-1 border-stone-300/90 bg-white/80 text-[12px] text-stone-700 hover:bg-white dark:border-stone-700 dark:bg-stone-800/80 dark:text-stone-200"
-          onClick={onOpenKnowledge}
-          title="从历史会话中搜索收藏卡片或高置信度结论并一键引入当前证据墙"
-        >
-          <Library size={12.5} />
-          <span className="hidden sm:inline">跨会话库</span>
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          className="h-7 gap-1 border-emerald-300/90 bg-emerald-50/80 text-[12px] text-emerald-800 hover:bg-emerald-100/80 dark:border-emerald-800/80 dark:bg-emerald-950/50 dark:text-emerald-200 dark:hover:bg-emerald-950"
-          onClick={onOpenLocalImport}
-          title="上传或拖入本地 PDF / CSV / TSV 实验数据，自动提取核心发现、数值与实体编号并一键入墙"
-        >
-          <FileUp size={12.5} />
-          <span className="hidden sm:inline">导入文件</span>
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          className="h-7 gap-1 border-stone-300/90 bg-white/80 text-[12px] text-stone-700 hover:bg-white dark:border-stone-700 dark:bg-stone-800/80 dark:text-stone-200"
-          onClick={onOpenAddClue}
-          title="手动新建证据卡片"
-        >
-          <Plus size={13} />
-          新建卡片
-        </Button>
+
+        {/* 4. 添加线索主按钮组（合并新建 / 本地导入 / 跨会话库） */}
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              size="sm"
+              className="h-7 gap-1 bg-emerald-700 text-[12px] text-white hover:bg-emerald-800 dark:bg-emerald-600 dark:hover:bg-emerald-500"
+              title="新建卡片、导入本地 PDF/CSV/TSV 湿实验数据，或从跨会话库引入"
+            >
+              <Plus size={13} />
+              <span>添加线索</span>
+              <ChevronDown size={11} className="opacity-80" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-52">
+            <DropdownMenuItem onClick={onOpenAddClue} className="gap-2 text-[12px]">
+              <Plus size={13.5} className="text-stone-700 dark:text-stone-200" />
+              <span>新建证据卡片</span>
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={onOpenLocalImport} className="gap-2 text-[12px]">
+              <FileUp size={13.5} className="text-emerald-600" />
+              <span>导入本地 PDF / CSV / TSV</span>
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={onOpenKnowledge} className="gap-2 text-[12px]">
+              <Library size={13.5} className="text-sky-600" />
+              <span>从跨会话知识库引入</span>
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+
+        {/* 4b. 更多画布工具（收纳低频布局 / 多选 / 手动体检） */}
+        {totalNodesCount > 0 && (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 w-7 border-stone-300/90 bg-white/85 p-0 text-stone-700 hover:bg-white dark:border-stone-700 dark:bg-stone-800/80 dark:text-stone-200"
+                title="更多画布工具（因果分层 / 整理排版 / 多选模式 / 手动体检）"
+                aria-label="更多画布工具"
+              >
+                <MoreHorizontal size={14} />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-48">
+              {viewMode === 'canvas' && displayNodesCount > 1 && (
+                <>
+                  <DropdownMenuLabel className="text-[11px] text-stone-500">
+                    画布排版
+                  </DropdownMenuLabel>
+                  <DropdownMenuItem onClick={onCausalLayout} className="justify-between text-[12px]">
+                    <span className="flex items-center gap-2">
+                      <Layers size={13} className="text-amber-700" />
+                      因果分层排布
+                    </span>
+                    {layoutMode === 'causal' && <Check size={13} className="text-emerald-600" />}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={onRelayout} className="gap-2 text-[12px]">
+                    <LayoutGrid size={13} />
+                    <span>自动整理排版</span>
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                </>
+              )}
+              {displayNodesCount > 0 && (
+                <DropdownMenuItem onClick={onToggleSelectMode} className="justify-between text-[12px]">
+                  <span className="flex items-center gap-2">
+                    <CheckSquare size={13} />
+                    {selectMode ? '退出多选模式' : '开启批量多选'}
+                  </span>
+                  {selectMode && <Check size={13} className="text-emerald-600" />}
+                </DropdownMenuItem>
+              )}
+              <DropdownMenuItem onClick={onOpenHealthCheck} className="gap-2 text-[12px]">
+                <ShieldCheck size={13} className="text-emerald-600" />
+                <span>证据墙全量体检</span>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
       </div>
     </div>
   );

@@ -27,6 +27,7 @@ import {
   buildChimeraXScript,
   extractResidueSites,
 } from '../../../src/lib/chimerax-export'
+import { computeSilentBoardPulse } from '../../../src/lib/silent-audit'
 import {
   findDuplicateCitations,
   selectBackboneSubgraph,
@@ -588,5 +589,43 @@ describe('board-layout core question single-column spacing', () => {
       position: { x: i < 3 ? 0 : 296, y: (i % 3) * 188 },
     }))
     expect(hasOverlapOrCramped(legacyStaggered)).toBe(true)
+  })
+})
+
+describe('silent-audit zero-LLM board health pulse', () => {
+  test('stays quiet when board is healthy and surfaces attention capsule when anomalies exist', () => {
+    const q = makeNode({ id: 'q1', kind: 'question', title: 'Core Q' })
+    const h = makeNode({ id: 'h1', kind: 'hypothesis', title: 'Hyp 1' })
+    const e1 = makeNode({ id: 'e1', kind: 'evidence', title: 'Ev 1', sourceRef: 'PMID:38123456' })
+    const e2 = makeNode({ id: 'e2', kind: 'evidence', title: 'Ev 2', sourceRef: 'PMID:38123457' })
+    const healthyEdges = [
+      makeEdge('ed1', 'h1', 'q1', 'answers'),
+      makeEdge('ed2', 'e1', 'h1', 'supports'),
+      makeEdge('ed3', 'e2', 'h1', 'supports'),
+    ]
+    const clean = computeSilentBoardPulse([q, h, e1, e2], healthyEdges, {
+      dupGroupsCount: 0,
+      unverifiedCount: 0,
+    })
+    expect(clean.score).toBe(100)
+    expect(clean.needsAttention).toBe(false)
+
+    const missingSrc = makeNode({ id: 'e3', kind: 'evidence', title: 'No ref', sourceRef: '', sourceUrl: '' })
+    const orphan = makeNode({ id: 'o1', kind: 'insight', title: 'Orphan insight' })
+    const noisyEdges = [
+      ...healthyEdges,
+      makeEdge('ed-dup', 'e1', 'h1', 'supports'),
+      makeEdge('ed-bad', 'e3', 'non-existent', 'relates'),
+    ]
+    const pulse = computeSilentBoardPulse([q, h, e1, e2, missingSrc, orphan], noisyEdges, {
+      dupGroupsCount: 2,
+      unverifiedCount: 3,
+    })
+    expect(pulse.needsAttention).toBe(true)
+    expect(pulse.score).toBeLessThan(90)
+    expect(pulse.invalidEdgeCount).toBe(2)
+    expect(pulse.missingSourceCount).toBe(1)
+    expect(pulse.orphanCount).toBe(2)
+    expect(pulse.topIssueHint).toContain('异常边')
   })
 })

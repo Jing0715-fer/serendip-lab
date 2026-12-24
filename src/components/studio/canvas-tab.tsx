@@ -11,6 +11,7 @@ import { useStudio } from '@/store/studio';
 import { NODE_KIND_LABEL, type EdgeRelation, type NodeKind } from '@/lib/types';
 import { resolveCitationUrl } from '@/lib/citation';
 import { findDuplicateCitations, selectBackboneSubgraph, selectContradictionSubgraph, type ConflictCluster } from '@/lib/dedup';
+import { computeSilentBoardPulse } from '@/lib/silent-audit';
 import {
   buildHypothesisExecutiveSummary,
   downloadHypothesisFocusedBriefMarkdown,
@@ -123,10 +124,15 @@ export function CanvasTab() {
     if (qNodes.length < 2) return [];
     return qNodes.map((q) => {
       const chain = traceCausalChain(q.id, nodes, edges, { maxDepth: 4 });
+      const conflictCount = chain
+        ? chain.chainEdges.filter((e) => e.relation === 'contradicts').length +
+          chain.chainNodes.filter((n) => n.status === 'contradicted').length
+        : 0;
       return {
         question: q,
         chain,
         count: chain ? chain.stats.totalNodes : 1,
+        conflictCount,
       };
     });
   }, [nodes, edges]);
@@ -221,6 +227,14 @@ export function CanvasTab() {
   const { groups: dupGroups, duplicateNodeIds } = useMemo(
     () => findDuplicateCitations(displayNodes),
     [displayNodes]
+  );
+  const silentPulse = useMemo(
+    () =>
+      computeSilentBoardPulse(nodes, edges, {
+        dupGroupsCount: dupGroups.length,
+        unverifiedCount: unverifiedNodes.length,
+      }),
+    [nodes, edges, dupGroups.length, unverifiedNodes.length]
   );
 
   const highlightIds = useMemo(() => {
@@ -963,6 +977,7 @@ export function CanvasTab() {
         selectMode={selectMode}
         selectedCount={validSelectedIds.size}
         onToggleSelectMode={toggleSelectMode}
+        silentPulse={silentPulse}
         onOpenHealthCheck={() => setHealthOpen(true)}
         onOpenKnowledge={() => setKnowledgeOpen(true)}
         onOpenLocalImport={() => setLocalImportOpen(true)}
@@ -1006,7 +1021,7 @@ export function CanvasTab() {
                     ? 'border-amber-700 bg-amber-700 font-medium text-amber-50 shadow-2xs'
                     : 'border-amber-300/80 bg-white/85 text-stone-800 hover:border-amber-500 hover:bg-amber-50 dark:border-amber-800/70 dark:bg-stone-900/70 dark:text-stone-200'
                 )}
-                title={`${lane.question.title}（点击仅看该核心问题及其关联的 ${lane.count} 张卡片）`}
+                title={`${lane.question.title}（关联 ${lane.count} 张卡片${lane.conflictCount > 0 ? ` · 含 ${lane.conflictCount} 处冲突信号` : ''}）`}
               >
                 <span className={cn('shrink-0 font-mono text-[10px] font-bold', active ? 'text-amber-100' : 'text-amber-700 dark:text-amber-400')}>
                   Q{idx + 1}
@@ -1015,6 +1030,20 @@ export function CanvasTab() {
                 <span className={cn('shrink-0 rounded-full px-1 text-[9.5px] tabular-nums', active ? 'bg-amber-50/20 text-amber-50' : 'bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-300')}>
                   {lane.count}
                 </span>
+                {lane.conflictCount > 0 && (
+                  <span
+                    className={cn(
+                      'inline-flex shrink-0 items-center gap-0.5 rounded-full px-1 text-[9.5px] font-semibold tabular-nums',
+                      active
+                        ? 'bg-rose-400/35 text-rose-50'
+                        : 'bg-rose-100 text-rose-700 dark:bg-rose-950/80 dark:text-rose-300'
+                    )}
+                    title={`该核心问题子图包含 ${lane.conflictCount} 处反驳/争议信号`}
+                  >
+                    <span className="h-1.5 w-1.5 rounded-full bg-rose-500" />
+                    {lane.conflictCount}
+                  </span>
+                )}
               </button>
             );
           })}
